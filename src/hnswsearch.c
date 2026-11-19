@@ -1462,11 +1462,8 @@ HnswSearchLayerDiskFastCore(char *base, HnswQuery * q, List *ep,
 		}
 	}
 
-	if (use_local_v && vh.tids.slots != NULL && !vh.tids.on_stack)
-	{
-		pfree(vh.tids.slots);
-		vh.tids.slots = NULL;
-	}
+	if (use_local_v)
+		hnsw_fast_visited_free(&vh.tids);
 
 	if (unlikely(async_batch != NULL))
 		pfree(async_batch);
@@ -1822,6 +1819,7 @@ HnswSearchLayerUpperDiskFast(HnswQuery * q, HnswElement entryPoint,
 		}
 
 		upper_vh.tids.slots = NULL;
+		upper_vh.tids.slots32 = NULL;
 		upper_vh.tids.mask = 0;
 		upper_vh.tids.count = 0;
 		upper_vh.tids.grow_at = 0;
@@ -1954,8 +1952,7 @@ HnswSearchLayerUpperDiskFast(HnswQuery * q, HnswElement entryPoint,
 			} while (improved);
 		}
 
-		if (upper_vh.tids.slots != NULL && !upper_vh.tids.on_stack)
-			pfree(upper_vh.tids.slots);
+		hnsw_fast_visited_free(&upper_vh.tids);
 		if (unlikely(async_batch != NULL))
 			pfree(async_batch);
 		if (unlikely(lm_max > lengthof(stack_unvisited)))

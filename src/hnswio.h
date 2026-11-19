@@ -18,7 +18,8 @@ extern __attribute__((visibility("hidden"))) pg_noinline bool
 HnswLoadNeighborTidsAndHashSlow(BlockNumber neighborPage, OffsetNumber neighborOffno,
 								uint8 level, uint8 version, Relation index,
 								HnswSupport * support, int m, int lm, int lc,
-								uint32 mask, uint64 *slots,
+								uint32 mask, const uint32 *slots32,
+								const uint64 *slots64,
 								uint64 *tids48, uint32 *buckets, int *n_tids_out);
 
 extern __attribute__((visibility("hidden"))) pg_noinline bool
@@ -136,6 +137,43 @@ HnswGetDistanceOptimisticImpl(HnswSupport *support, const Vector *a_vec, const V
 												use_avx_fma, NULL, distance_out);
 }
 
+static pg_attribute_always_inline void
+HnswEmitUnvisited(uint64 tid48, BlockNumber blkno, OffsetNumber offno,
+				  HnswUnvisited *unvisited_out, int *ulen_inout,
+				  bool collect_batch_meta, BlockNumber *batch_blocknums,
+				  uint16 *linp_offs, bool collect_calico_prefetch,
+				  HnswSupport *support, BlockNumber *prev_pref_blk,
+				  uint64 screen_rel_hash, bool screen_active,
+				  uint64 *key_hashes_out)
+{
+	int			ulen = *ulen_inout;
+
+	ItemPointerSet(&unvisited_out[ulen].indextid, blkno, offno);
+
+	if (screen_active)
+	{
+		uint64		kh = HnswScreenKeyHashFromTid48(screen_rel_hash, tid48);
+
+		key_hashes_out[ulen] = kh;
+		HnswScreenPrefetchTagsFromHash(kh);
+	}
+	else if (collect_batch_meta)
+	{
+		batch_blocknums[ulen] = blkno;
+		linp_offs[ulen] = likely(offno >= FirstOffsetNumber &&
+								 offno <= (BLCKSZ - SizeOfPageHeaderData) / sizeof(ItemIdData))
+			? (uint16) (offsetof(PageHeaderData, pd_linp) + (offno - 1) * sizeof(ItemIdData))
+			: 0;
+		if (likely(collect_calico_prefetch && support != NULL) && blkno != *prev_pref_blk)
+		{
+			calico_optimistic_prefetch_block(&support->read_handle, blkno);
+			*prev_pref_blk = blkno;
+		}
+	}
+
+	*ulen_inout = ulen + 1;
+}
+
 static pg_attribute_always_inline bool
 HnswCollectUnvisitedFromNeighborImpl(BlockNumber neighborPage, OffsetNumber neighborOffno,
 									 uint8 level, uint8 version,
@@ -156,10 +194,9 @@ HnswCollectUnvisitedFromNeighborImpl(BlockNumber neighborPage, OffsetNumber neig
 	int			n_tids = 0;
 	int			ulen = 0;
 	HnswFastVisited *fv = &v->tids;
+	uint32	   *slots32;
 	uint64	   *slots;
 	uint32		mask;
-	uint64		gen_prefix;
-	uint16		gen;
 	BlockNumber prev_pref_blk = InvalidBlockNumber;
 	const bool	opt_active = (calico_enable_optimistic_reads &&
 							  calico_is_active() && !RelationUsesLocalBuffers(index));
@@ -169,15 +206,14 @@ HnswCollectUnvisitedFromNeighborImpl(BlockNumber neighborPage, OffsetNumber neig
 	if (unlikely(fv->count + lm > fv->grow_at))
 		hnsw_fast_visited_grow(fv, (uint32) lm);
 
+	slots32 = fv->slots32;
 	slots = fv->slots;
 	mask = fv->mask;
-	gen = fv->gen;
-	gen_prefix = (uint64) gen << 48;
 
 	/*
 	 * Fast optimistic neighbor load + single-pass TID hash & prefetch:
 	 * read ntup->indextids directly into registers, prefetch visited slots,
-	 * and validate translation entry before mutating fv->slots.
+	 * and validate translation entry before mutating fv->slots/fv->slots32.
 	 */
 	if (likely(opt_active && (pre_slot != NULL || support != NULL)))
 	{
@@ -235,7 +271,7 @@ HnswCollectUnvisitedFromNeighborImpl(BlockNumber neighborPage, OffsetNumber neig
 						pos = hnsw_hash_tid48(tid48) & mask;
 						tids48[cnt] = tid48;
 						buckets[cnt] = pos;
-						__builtin_prefetch(&slots[pos], 0, 3);
+						__builtin_prefetch(slots32 != NULL ? (const void *) &slots32[pos] : (const void *) &slots[pos], 0, 3);
 						cnt++;
 					}
 
@@ -253,67 +289,109 @@ HnswCollectUnvisitedFromNeighborImpl(BlockNumber neighborPage, OffsetNumber neig
 	}
 
 	if (!HnswLoadNeighborTidsAndHashSlow(neighborPage, neighborOffno, level, version,
-										 index, support, m, lm, lc, mask, slots,
+										 index, support, m, lm, lc, mask, slots32, slots,
 										 tids48, buckets, &n_tids))
 		return false;
 
 have_tids:
-	for (int i = 0; i < n_tids; i++)
 	{
-		uint64		tid48 = tids48[i];
-		uint64		target = gen_prefix | tid48;
-		uint32		pos = buckets[i];
-		bool		found = false;
+		int			i = 0;
 
-		for (;;)
+		if (likely(slots32 != NULL))
 		{
-			uint64		cur = slots[pos];
+			uint32		gen32 = fv->gen;
 
-			if (cur == target)
+			for (; i < n_tids; i++)
 			{
-				found = true;
-				break;
+				uint64		tid48 = tids48[i];
+				uint32		blkno = (uint32) (tid48 >> 16);
+				uint32		offno = (uint32) (tid48 & 0xffffU);
+				uint32		target32;
+				uint32		pos = buckets[i];
+				bool		found = false;
+
+				if (unlikely(!hnsw_visited32_fits(blkno, offno)))
+				{
+					hnsw_fast_visited_promote_u64(fv);
+					slots = fv->slots;
+					break;
+				}
+
+				target32 = hnsw_visited32_pack(gen32, blkno, offno);
+
+				for (;;)
+				{
+					uint32		cur = slots32[pos];
+
+					if (cur == target32)
+					{
+						found = true;
+						break;
+					}
+					if ((cur >> HNSW_VISITED32_GEN_SHIFT) != gen32)
+					{
+						slots32[pos] = target32;
+						fv->count++;
+						break;
+					}
+					pos = (pos + 1) & mask;
+				}
+
+				if (!found)
+					HnswEmitUnvisited(tid48, blkno, (OffsetNumber) offno,
+									  unvisited_out, &ulen,
+									  collect_batch_meta, batch_blocknums,
+									  linp_offs, collect_calico_prefetch,
+									  support, &prev_pref_blk,
+									  screen_rel_hash, screen_active,
+									  key_hashes_out);
 			}
-			if ((uint16) (cur >> 48) != gen)
-			{
-				slots[pos] = target;
-				fv->count++;
-				break;
-			}
-			pos = (pos + 1) & mask;
 		}
 
-		if (!found)
+		if (unlikely(i < n_tids))
 		{
-			BlockNumber blkno = (BlockNumber) (tid48 >> 16);
-			OffsetNumber offno = (OffsetNumber) (tid48 & 0xffffU);
+			uint16		gen = fv->gen;
+			uint64		gen_prefix = (uint64) gen << 48;
 
-			ItemPointerSet(&unvisited_out[ulen].indextid,
-						   blkno,
-						   offno);
-
-			if (screen_active)
+			for (; i < n_tids; i++)
 			{
-				uint64		kh = HnswScreenKeyHashFromTid48(screen_rel_hash, tid48);
+				uint64		tid48 = tids48[i];
+				uint64		target = gen_prefix | tid48;
+				uint32		pos = buckets[i];
+				bool		found = false;
 
-				key_hashes_out[ulen] = kh;
-				HnswScreenPrefetchTagsFromHash(kh);
-			}
-			else if (collect_batch_meta)
-			{
-				batch_blocknums[ulen] = blkno;
-				linp_offs[ulen] = likely(offno >= FirstOffsetNumber &&
-										 offno <= (BLCKSZ - SizeOfPageHeaderData) / sizeof(ItemIdData))
-					? (uint16) (offsetof(PageHeaderData, pd_linp) + (offno - 1) * sizeof(ItemIdData))
-					: 0;
-				if (likely(collect_calico_prefetch && support != NULL) && blkno != prev_pref_blk)
+				for (;;)
 				{
-					calico_optimistic_prefetch_block(&support->read_handle, blkno);
-					prev_pref_blk = blkno;
+					uint64		cur = slots[pos];
+
+					if (cur == target)
+					{
+						found = true;
+						break;
+					}
+					if ((uint16) (cur >> 48) != gen)
+					{
+						slots[pos] = target;
+						fv->count++;
+						break;
+					}
+					pos = (pos + 1) & mask;
+				}
+
+				if (!found)
+				{
+					BlockNumber blkno = (BlockNumber) (tid48 >> 16);
+					OffsetNumber offno = (OffsetNumber) (tid48 & 0xffffU);
+
+					HnswEmitUnvisited(tid48, blkno, offno,
+									  unvisited_out, &ulen,
+									  collect_batch_meta, batch_blocknums,
+									  linp_offs, collect_calico_prefetch,
+									  support, &prev_pref_blk,
+									  screen_rel_hash, screen_active,
+									  key_hashes_out);
 				}
 			}
-
-			ulen++;
 		}
 	}
 

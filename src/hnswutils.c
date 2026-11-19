@@ -1127,7 +1127,8 @@ pg_noinline bool
 HnswLoadNeighborTidsAndHashSlow(BlockNumber neighborPage, OffsetNumber neighborOffno,
 								uint8 level, uint8 version, Relation index,
 								HnswSupport * support, int m, int lm, int lc,
-								uint32 mask, uint64 *slots,
+								uint32 mask, const uint32 *slots32,
+								const uint64 *slots64,
 								uint64 *tids48, uint32 *buckets, int *n_tids_out)
 {
 	ItemPointerData indextids[HNSW_MAX_M * 2];
@@ -1151,7 +1152,7 @@ HnswLoadNeighborTidsAndHashSlow(BlockNumber neighborPage, OffsetNumber neighborO
 		pos = hnsw_hash_tid48(tid48) & mask;
 		tids48[n_tids] = tid48;
 		buckets[n_tids] = pos;
-		__builtin_prefetch(&slots[pos], 0, 3);
+		__builtin_prefetch(slots32 != NULL ? (const void *) &slots32[pos] : (const void *) &slots64[pos], 0, 3);
 		n_tids++;
 	}
 
@@ -1840,11 +1841,8 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 	if (unlikely(async_batch != NULL))
 		pfree(async_batch);
 
-	if (use_local_v && !inMemory && vh.tids.slots != NULL && !vh.tids.on_stack)
-	{
-		pfree(vh.tids.slots);
-		vh.tids.slots = NULL;
-	}
+	if (use_local_v && !inMemory)
+		hnsw_fast_visited_free(&vh.tids);
 
 	/* Add each element of W to w */
 	while (!pairingheap_is_empty(W))

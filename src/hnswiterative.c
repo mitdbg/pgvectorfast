@@ -203,14 +203,32 @@ HnswLoadIterativeKeyOptimisticSlotImpl(HnswSupport *support, OffsetNumber offno,
 	level = etup->level;
 	version = etup->version;
 	nb = etup->neighbortid;
-	for (int i = 0; i < HNSW_HEAPTIDS; i++)
 	{
-		ItemPointerData htid;
+		ItemPointerData htid0;
 
-		memcpy(&htid, &etup->heaptids[i], sizeof(ItemPointerData));
-		if (!ItemPointerIsValid(&htid))
-			break;
-		htids[n_ht++] = htid;
+		memcpy(&htid0, &etup->heaptids[0], sizeof(ItemPointerData));
+		if (likely(ItemPointerIsValid(&htid0)))
+		{
+			ItemPointerData htid1;
+
+			htids[0] = htid0;
+			n_ht = 1;
+			memcpy(&htid1, &etup->heaptids[1], sizeof(ItemPointerData));
+			if (unlikely(ItemPointerIsValid(&htid1)))
+			{
+				htids[1] = htid1;
+				n_ht = 2;
+				for (int i = 2; i < HNSW_HEAPTIDS; i++)
+				{
+					ItemPointerData htid;
+
+					memcpy(&htid, &etup->heaptids[i], sizeof(ItemPointerData));
+					if (!ItemPointerIsValid(&htid))
+						break;
+					htids[n_ht++] = htid;
+				}
+			}
+		}
 	}
 
 	if (unlikely(!calico_optimistic_validate(slot->entry_ptr, slot->version)))
@@ -1081,7 +1099,7 @@ HnswSearchIterativeCore(HnswQuery *q, int ef, Relation index,
 					if (n_popped > 0)
 					{
 						if (count > 0 &&
-							(n_popped >= 2 || ef < 32 || count >= 8 ||
+							(n_popped >= 2 || ef < 32 || count >= 24 ||
 							 calico_optimistic_neighbor_fallbacks != nb_fb_before))
 							break;
 						if (count + lm > (int) lengthof(unvisited))
@@ -1113,10 +1131,11 @@ HnswSearchIterativeCore(HnswQuery *q, int ef, Relation index,
 						}
 					}
 
+					pop_node = HnswIterativeGetNode(state, pop_key.id);
+					__builtin_prefetch(pop_node, 0, 3);
 					state->candidates[0] = state->candidates[--candidate_count];
 					if (candidate_count > 0)
 						HnswIterativeSiftDownMin4(state->candidates, candidate_count, 0);
-					pop_node = HnswIterativeGetNode(state, pop_key.id);
 					if (HnswCollectUnvisitedFromNeighbor(pop_node->neighborPage,
 														 pop_node->neighborOffno,
 														 pop_node->level,
@@ -1149,6 +1168,9 @@ HnswSearchIterativeCore(HnswQuery *q, int ef, Relation index,
 				bool		all_resident = false;
 				HnswPipeCand prev_p0 = pipe[0];
 				HnswPipeCand prev_p1 = pipe[1];
+
+				if (doPipe && candidate_count > 0)
+					__builtin_prefetch(HnswIterativeGetNode(state, state->candidates[0].id), 0, 3);
 
 				if (likely(useBatchOpt))
 				{
