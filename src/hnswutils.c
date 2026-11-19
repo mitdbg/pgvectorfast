@@ -1264,10 +1264,13 @@ HnswLoadUnvisitedRaw(BlockNumber neighborPage, OffsetNumber neighborOffno,
 					etups_out[j] = NULL;
 					etup_limits_out[j] = 0;
 				}
-				for (int j = 0; j < stage_b_prime; j++)
-					HnswPrefetchTupleStageB(etups_out[j], etup_limits_out[j]);
-				if (count > 0)
-					HnswPrefetchTupleStageC(etups_out[0], etup_limits_out[0]);
+				if (tuple_prefetch_bytes <= 2048)
+				{
+					for (int j = 0; j < stage_b_prime; j++)
+						HnswPrefetchTupleStageB(etups_out[j], etup_limits_out[j]);
+					if (count > 0)
+						HnswPrefetchTupleStageC(etups_out[0], etup_limits_out[0]);
+				}
 			}
 			else if (etups_out != NULL)
 			{

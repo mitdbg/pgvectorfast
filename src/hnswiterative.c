@@ -281,8 +281,142 @@ HnswScoreIterativeResidentBody(HnswQuery *q, int ef, int m, int lm,
 	CalicoReadHandle *const read_handle = optimistic ? &support->read_handle : NULL;
 	HnswPipeCand p0 = pipe[0];
 	HnswPipeCand p1 = pipe[1];
+	int			i = 0;
 
-	for (int i = 0; i < count; i++)
+#if defined(VECTOR_NATIVE_AVX_FMA) || defined(USE_DISPATCH)
+	if (
+#if !defined(VECTOR_NATIVE_AVX_FMA)
+		force_avx_fma &&
+#endif
+		doStepPrefetch && optimistic && query != NULL &&
+		cand_etups != NULL && vec_size > 2048 && count >= 4)
+	{
+		const Vector *cur_vecs[4];
+		bool		have_cur = HnswResolveBatchVecs(unvisited, slots,
+													cand_etups, NULL, buf_blocks,
+													prefetch, minimum,
+													0, 4, cur_vecs) &&
+			HnswValidateVecHeaders(cand_etups, query, vec_size, 0, 4);
+
+		while (have_cur && i + 3 < count)
+		{
+			const Vector *next_vecs[4];
+			int			rem_next = count - (i + 4);
+			int			next_cnt = Min(4, rem_next);
+			bool		have_next = false;
+			float		dists[4];
+
+			if (doPipe)
+			{
+				HnswAdvancePipeCand(&p0, i, m, lm, buf_blocks, read_handle);
+				HnswAdvancePipeCand(&p1, i, m, lm, buf_blocks, read_handle);
+			}
+
+			if (next_cnt > 0)
+			{
+				have_next = HnswResolveBatchVecs(unvisited, slots,
+												 cand_etups, NULL, buf_blocks,
+												 prefetch, minimum,
+												 i + 4, next_cnt, next_vecs);
+				if (have_next)
+				{
+					for (int k = next_cnt; k < 4; k++)
+						next_vecs[k] = next_vecs[0];
+				}
+			}
+
+			HnswComputeX4DistancesAvxFma(support, query->dim, query->x,
+										 cur_vecs, next_vecs, have_next, dists);
+
+			for (int k = 0; k < 4; k++)
+			{
+				int			idx = i + k;
+				HnswElementTuple etup = cand_etups[idx];
+				HnswIterativeKey next;
+				uint8		level = etup->level;
+				uint8		version = etup->version;
+				ItemPointerData nb = etup->neighbortid;
+				ItemPointerData htids[HNSW_HEAPTIDS];
+				uint8		n_ht = 0;
+
+				for (int h = 0; h < HNSW_HEAPTIDS; h++)
+				{
+					ItemPointerData htid;
+
+					memcpy(&htid, &etup->heaptids[h], sizeof(ItemPointerData));
+					if (!ItemPointerIsValid(&htid))
+						break;
+					htids[n_ht++] = htid;
+				}
+
+				if (unlikely(etup->deleted ||
+							 !calico_optimistic_validate(slots[idx].entry_ptr, slots[idx].version)))
+				{
+					HnswElementData element_data;
+					HnswElement element = &element_data;
+					BlockNumber block = ItemPointerGetBlockNumber(&unvisited[idx].indextid);
+					OffsetNumber offset = ItemPointerGetOffsetNumber(&unvisited[idx].indextid);
+					double		distance;
+
+					HnswLoadElementImpl(block, offset, &distance, q, index, support,
+										false, NULL, &element);
+					next = HnswIterativeRememberElement(state, element, distance);
+				}
+				else
+				{
+					next = HnswIterativeRememberRaw(state,
+													ItemPointerGetBlockNumber(&nb),
+													ItemPointerGetOffsetNumber(&nb),
+													level, version, htids, n_ht,
+													(double) dists[k]);
+				}
+
+				if (HnswIterativeCommit(state, next, ef, candidate_count, result_count) &&
+					doPipe && state->candidates[0].id != p0.id)
+				{
+					uint32		new_id = state->candidates[0].id;
+
+					if (new_id == p1.id)
+					{
+						HnswPipeCand tmp = p0;
+
+						p0 = p1;
+						p1 = tmp;
+					}
+					else
+					{
+						const HnswIterativeNode *p0_node;
+
+						p1 = p0;
+						p0.id = new_id;
+						p0_node = HnswIterativeGetNode(state, new_id);
+						__builtin_prefetch(p0_node, 0, 3);
+						p0.page = p0_node->neighborPage;
+						p0.off = p0_node->neighborOffno;
+						p0.level = p0_node->level;
+						calico_optimistic_prefetch_block(read_handle, p0.page);
+						p0.stage = 1;
+						p0.at_i = (int16) idx;
+					}
+				}
+			}
+
+			i += 4;
+			if (have_next && next_cnt == 4)
+			{
+				cur_vecs[0] = next_vecs[0];
+				cur_vecs[1] = next_vecs[1];
+				cur_vecs[2] = next_vecs[2];
+				cur_vecs[3] = next_vecs[3];
+				have_cur = HnswValidateVecHeaders(cand_etups, query, vec_size, i, 4);
+			}
+			else
+				have_cur = false;
+		}
+	}
+#endif
+
+	for (; i < count; i++)
 	{
 		HnswIterativeKey next;
 		BlockNumber block = ItemPointerGetBlockNumber(&unvisited[i].indextid);
@@ -290,7 +424,7 @@ HnswScoreIterativeResidentBody(HnswQuery *q, int ef, int m, int lm,
 		HnswElementTuple cached_etup;
 		const float *pref_bx = NULL;
 
-		if (doStepPrefetch)
+		if (doStepPrefetch && vec_size <= 2048)
 		{
 			if (i + 8 < count && likely(slots[i + 8].opt_valid))
 			{
@@ -735,8 +869,7 @@ static pg_attribute_always_inline bool
 HnswPrimeIterativeUnvisited(Relation index, HnswSupport *support,
 							const HnswUnvisited *unvisited, int count,
 							const BlockNumber *batch_blocknums,
-							const uint16 *linp_offs,
-							bool useBatchOpt,
+							bool useBatchOpt, bool all_resident,
 							CalicoOptimisticSlot *slots_out,
 							HnswElementTuple *cand_etups,
 							Size prefetch, Size minimum,
@@ -745,12 +878,6 @@ HnswPrimeIterativeUnvisited(Relation index, HnswSupport *support,
 {
 	if (likely(useBatchOpt))
 	{
-		bool		all_resident;
-
-		all_resident = calico_optimistic_lookup_batch_slots_noprefetch(&support->read_handle,
-																		batch_blocknums,
-																		count,
-																		slots_out);
 		if (unlikely(!all_resident))
 		{
 			if (cand_etups != NULL)
@@ -762,26 +889,31 @@ HnswPrimeIterativeUnvisited(Relation index, HnswSupport *support,
 		}
 		else if (likely(prefetch > 0 && cand_etups != NULL))
 		{
-			int			linp_prime = Min(count, 8);
-
-			for (int j = 0; j < linp_prime; j++)
+			if (prefetch > 2048 && count >= 4)
 			{
-				if (likely(slots_out[j].resident && linp_offs[j] != 0))
-					__builtin_prefetch((const char *) CalicoFramePageBase(buf_blocks, slots_out[j].frame_id) + linp_offs[j], 0, 3);
+				for (int j = 0; j < 4; j++)
+					cand_etups[j] = HnswResolveIterativeTuple(buf_blocks, &slots_out[j],
+															  ItemPointerGetOffsetNumber(&unvisited[j].indextid),
+															  prefetch, minimum, HNSW_ITUP_PREF_HDR);
+				for (int j = 4; j < count; j++)
+					cand_etups[j] = NULL;
 			}
-			cand_etups[0] = HnswResolveIterativeTuple(buf_blocks, &slots_out[0],
-													  ItemPointerGetOffsetNumber(&unvisited[0].indextid),
-													  prefetch, minimum, HNSW_ITUP_PREF_L1);
-			if (count > 1)
-				cand_etups[1] = HnswResolveIterativeTuple(buf_blocks, &slots_out[1],
-														  ItemPointerGetOffsetNumber(&unvisited[1].indextid),
-														  prefetch, minimum, HNSW_ITUP_PREF_L2);
-			for (int j = 2; j < Min(count, 4); j++)
-				cand_etups[j] = HnswResolveIterativeTuple(buf_blocks, &slots_out[j],
-														  ItemPointerGetOffsetNumber(&unvisited[j].indextid),
-														  prefetch, minimum, HNSW_ITUP_PREF_HDR);
-			for (int j = 4; j < count; j++)
-				cand_etups[j] = NULL;
+			else
+			{
+				cand_etups[0] = HnswResolveIterativeTuple(buf_blocks, &slots_out[0],
+														  ItemPointerGetOffsetNumber(&unvisited[0].indextid),
+														  prefetch, minimum, HNSW_ITUP_PREF_L1);
+				if (count > 1)
+					cand_etups[1] = HnswResolveIterativeTuple(buf_blocks, &slots_out[1],
+															  ItemPointerGetOffsetNumber(&unvisited[1].indextid),
+															  prefetch, minimum, HNSW_ITUP_PREF_L2);
+				for (int j = 2; j < Min(count, 4); j++)
+					cand_etups[j] = HnswResolveIterativeTuple(buf_blocks, &slots_out[j],
+															  ItemPointerGetOffsetNumber(&unvisited[j].indextid),
+															  prefetch, minimum, HNSW_ITUP_PREF_HDR);
+				for (int j = 4; j < count; j++)
+					cand_etups[j] = NULL;
+			}
 		}
 		else if (cand_etups != NULL)
 		{
@@ -1014,8 +1146,27 @@ HnswSearchIterativeCore(HnswQuery *q, int ef, Relation index,
 			}
 
 			{
+				bool		all_resident = false;
 				HnswPipeCand prev_p0 = pipe[0];
 				HnswPipeCand prev_p1 = pipe[1];
+
+				if (likely(useBatchOpt))
+				{
+					all_resident = calico_optimistic_lookup_batch_slots_noprefetch(&support->read_handle,
+																					batch_blocknums,
+																					count,
+																					slots);
+					if (likely(all_resident && prefetch > 0))
+					{
+						int			linp_prime = Min(count, 8);
+
+						for (int j = 0; j < linp_prime; j++)
+						{
+							if (likely(slots[j].resident && linp_offs[j] != 0))
+								__builtin_prefetch((const char *) CalicoFramePageBase(buf_blocks, slots[j].frame_id) + linp_offs[j], 0, 3);
+						}
+					}
+				}
 
 				pipe[0].entry_ptr = NULL;
 				pipe[0].opt_ver = 0;
@@ -1118,13 +1269,13 @@ HnswSearchIterativeCore(HnswQuery *q, int ef, Relation index,
 						}
 					}
 				}
-			}
 
-			asynchronous = HnswPrimeIterativeUnvisited(index, support, unvisited, count,
-													   batch_blocknums, linp_offs,
-													   useBatchOpt, slots,
-													   useBatchOpt ? cand_etups : NULL,
-													   prefetch, minimum, buf_blocks, &batch);
+				asynchronous = HnswPrimeIterativeUnvisited(index, support, unvisited, count,
+														   batch_blocknums,
+														   useBatchOpt, all_resident, slots,
+														   useBatchOpt ? cand_etups : NULL,
+														   prefetch, minimum, buf_blocks, &batch);
+			}
 			if (useBatchOpt &&
 				unlikely(asynchronous || calico_optimistic_neighbor_fallbacks != nb_fb_before))
 			{

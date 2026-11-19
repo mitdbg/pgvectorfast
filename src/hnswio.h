@@ -143,6 +143,7 @@ HnswCollectUnvisitedFromNeighbor(BlockNumber neighborPage, OffsetNumber neighbor
 	uint32		mask;
 	uint64		gen_prefix;
 	uint16		gen;
+	BlockNumber prev_pref_blk = InvalidBlockNumber;
 	const bool	opt_active = (calico_enable_optimistic_reads &&
 							  calico_is_active() && !RelationUsesLocalBuffers(index));
 
@@ -281,8 +282,11 @@ have_tids:
 										 offno <= (BLCKSZ - SizeOfPageHeaderData) / sizeof(ItemIdData))
 					? (uint16) (offsetof(PageHeaderData, pd_linp) + (offno - 1) * sizeof(ItemIdData))
 					: 0;
-				if (likely(support != NULL))
+				if (likely(support != NULL) && blkno != prev_pref_blk)
+				{
 					calico_optimistic_prefetch_block(&support->read_handle, blkno);
+					prev_pref_blk = blkno;
+				}
 			}
 
 			ulen++;
@@ -292,6 +296,173 @@ have_tids:
 	*unvisited_cnt_out = ulen;
 	return true;
 }
+
+static pg_attribute_always_inline void
+HnswPrefetchLinpSlot(const char *buf_blocks, const CalicoOptimisticSlot *slot,
+					 OffsetNumber offno)
+{
+	if (likely(slot->opt_valid) &&
+		likely(offno >= FirstOffsetNumber &&
+			   offno <= (BLCKSZ - SizeOfPageHeaderData) / sizeof(ItemIdData)))
+	{
+		Page		p = CalicoFramePageBase(buf_blocks, slot->frame_id);
+
+		__builtin_prefetch(PageGetItemId(p, offno), 0, 3);
+	}
+}
+
+/*
+ * Resolve a contiguous group of cnt <= 4 resident HnswElementTuple vector
+ * pointers without issuing StageB/StageC bursts.
+ */
+static pg_attribute_always_inline bool
+HnswResolveBatchVecs(const HnswUnvisited *unvisited,
+					 const CalicoOptimisticSlot *slots,
+					 HnswElementTuple *etups,
+					 uint16 *limits,
+					 const char *buf_blocks,
+					 Size tuple_bytes,
+					 Size min_valid_bytes,
+					 int base, int cnt,
+					 const Vector *vecs_out[4])
+{
+	for (int k = 0; k < cnt; k++)
+	{
+		int			idx = base + k;
+		const CalicoOptimisticSlot *slot = &slots[idx];
+		HnswElementTuple etup;
+		OffsetNumber offno;
+		Page		page;
+		ItemIdData	item;
+		unsigned	offset;
+		unsigned	length;
+		Size		limit;
+
+		if (unlikely(!slot->opt_valid || slot->entry_ptr == NULL))
+			return false;
+
+		if (etups[idx] != NULL)
+		{
+			vecs_out[k] = (const Vector *) &etups[idx]->data;
+			continue;
+		}
+
+		offno = ItemPointerGetOffsetNumber(&unvisited[idx].indextid);
+		if (unlikely(offno < FirstOffsetNumber ||
+					 offno > (BLCKSZ - SizeOfPageHeaderData) / sizeof(ItemIdData)))
+			return false;
+
+		page = CalicoFramePageBase(buf_blocks, slot->frame_id);
+		item = *(volatile ItemIdData *) PageGetItemId(page, offno);
+		if (unlikely(!ItemIdIsNormal(&item)))
+			return false;
+
+		offset = ItemIdGetOffset(&item);
+		length = ItemIdGetLength(&item);
+		if (unlikely(offset < SizeOfPageHeaderData ||
+					 length < sizeof(HnswElementTupleData) ||
+					 length < min_valid_bytes ||
+					 offset + length > BLCKSZ))
+			return false;
+
+		limit = Min(tuple_bytes, (Size) length);
+		if (unlikely(limit == 0))
+			return false;
+
+		etup = (HnswElementTuple) (page + offset);
+		etups[idx] = etup;
+		if (limits != NULL)
+			limits[idx] = (uint16) limit;
+		vecs_out[k] = (const Vector *) &etup->data;
+	}
+	return true;
+}
+
+/*
+ * Validate deleted flag and varlena vector headers for a resolved batch before
+ * computing distances optimistically.
+ */
+static pg_attribute_always_inline bool
+HnswValidateVecHeaders(HnswElementTuple *etups, const Vector *a_vec,
+					   Size vec_size, int base, int cnt)
+{
+	int16		a_dim = a_vec->dim;
+	uint32		expected_vl = (uint32) vec_size;
+
+	for (int k = 0; k < cnt; k++)
+	{
+		HnswElementTuple etup = etups[base + k];
+		const Vector *b_ptr = (const Vector *) &etup->data;
+		uint32		vl_len = __atomic_load_n((const uint32 *) &b_ptr->vl_len_, __ATOMIC_RELAXED);
+		int16		b_dim = __atomic_load_n((const int16 *) &b_ptr->dim, __ATOMIC_RELAXED);
+
+		if (unlikely(etup->deleted || b_dim != a_dim || b_dim <= 0 ||
+					 (vl_len >> 2) != expected_vl || (vl_len & 0x03) != 0))
+			return false;
+	}
+	return true;
+}
+
+#if defined(VECTOR_NATIVE_AVX_FMA) || defined(USE_DISPATCH)
+#if !defined(VECTOR_NATIVE_AVX_FMA)
+VECTOR_TARGET_AVX_FMA
+#endif
+static inline void
+HnswComputeX4DistancesAvxFma(HnswSupport *support, int dim, const float *ax,
+							 const Vector *cur_vecs[4],
+							 const Vector *next_vecs[4], bool have_next,
+							 float dists_out[4])
+{
+	float		d0, d1, d2, d3;
+	const bool	is_l2 = (support->vectorDistance == HNSW_VECTOR_DISTANCE_L2);
+
+	if (have_next)
+	{
+		if (is_l2)
+			VectorL2SquaredX4AvxFmaPrefetchInline(dim, ax,
+												 cur_vecs[0]->x, cur_vecs[1]->x,
+												 cur_vecs[2]->x, cur_vecs[3]->x,
+												 next_vecs[0]->x, next_vecs[1]->x,
+												 next_vecs[2]->x, next_vecs[3]->x,
+												 &d0, &d1, &d2, &d3);
+		else
+			VectorInnerProductX4AvxFmaPrefetchInline(dim, ax,
+													 cur_vecs[0]->x, cur_vecs[1]->x,
+													 cur_vecs[2]->x, cur_vecs[3]->x,
+													 next_vecs[0]->x, next_vecs[1]->x,
+													 next_vecs[2]->x, next_vecs[3]->x,
+													 &d0, &d1, &d2, &d3);
+	}
+	else
+	{
+		if (is_l2)
+			VectorL2SquaredX4AvxFmaInline(dim, ax,
+										 cur_vecs[0]->x, cur_vecs[1]->x,
+										 cur_vecs[2]->x, cur_vecs[3]->x,
+										 &d0, &d1, &d2, &d3);
+		else
+			VectorInnerProductX4AvxFmaInline(dim, ax,
+											 cur_vecs[0]->x, cur_vecs[1]->x,
+											 cur_vecs[2]->x, cur_vecs[3]->x,
+											 &d0, &d1, &d2, &d3);
+	}
+
+	if (is_l2)
+	{
+		dists_out[0] = d0;
+		dists_out[1] = d1;
+		dists_out[2] = d2;
+		dists_out[3] = d3;
+	}
+	else
+	{
+		dists_out[0] = -d0;
+		dists_out[1] = -d1;
+		dists_out[2] = -d2;
+		dists_out[3] = -d3;
+	}
+}
+#endif
 
 static inline void
 HnswInitOptDistanceParams(HnswQuery *q, Relation index, HnswSupport *support,
