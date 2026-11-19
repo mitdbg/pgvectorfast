@@ -3,7 +3,7 @@
 #define HNSWIO_H
 
 #include "hnswprefetch.h"
-#include "hnswscreen.h"
+#include "hnswdistfilter.h"
 #include "hnswvisited.h"
 #include "utils/rel.h"
 #include "vector_simd.h"
@@ -41,7 +41,7 @@ HnswLoadUnvisitedRaw(BlockNumber neighborPage, OffsetNumber neighborOffno,
 					 uint16 *etup_limits_out, CalicoAsyncBatch **batch_out_ptr);
 
 extern __attribute__((visibility("hidden"))) pg_noinline void
-HnswLoadUnvisitedScreened(BlockNumber neighborPage, OffsetNumber neighborOffno,
+HnswLoadUnvisitedDistFiltered(BlockNumber neighborPage, OffsetNumber neighborOffno,
 						  uint8 level, uint8 version,
 						  HnswUnvisited * unvisited, int *unvisitedLength,
 						  visited_hash * v, Relation index, HnswSupport * support,
@@ -49,7 +49,7 @@ HnswLoadUnvisitedScreened(BlockNumber neighborPage, OffsetNumber neighborOffno,
 						  CalicoOptimisticSlot *slots_out, Size tuple_prefetch_bytes,
 						  Size min_valid_bytes, HnswElementTuple *etups_out,
 						  uint16 *etup_limits_out, CalicoAsyncBatch **batch_out_ptr,
-						  uint64 screen_rel_hash, bool screen_active,
+						  uint64 dist_filter_rel_hash, bool dist_filter_active,
 						  uint64 *key_hashes_out);
 
 /* Read a line pointer once and bound every speculative tuple access to this
@@ -143,19 +143,19 @@ HnswEmitUnvisited(uint64 tid48, BlockNumber blkno, OffsetNumber offno,
 				  bool collect_batch_meta, BlockNumber *batch_blocknums,
 				  uint16 *linp_offs, bool collect_calico_prefetch,
 				  HnswSupport *support, BlockNumber *prev_pref_blk,
-				  uint64 screen_rel_hash, bool screen_active,
+				  uint64 dist_filter_rel_hash, bool dist_filter_active,
 				  uint64 *key_hashes_out)
 {
 	int			ulen = *ulen_inout;
 
 	ItemPointerSet(&unvisited_out[ulen].indextid, blkno, offno);
 
-	if (screen_active)
+	if (dist_filter_active)
 	{
-		uint64		kh = HnswScreenKeyHashFromTid48(screen_rel_hash, tid48);
+		uint64		kh = HnswDistFilterKeyHashFromTid48(dist_filter_rel_hash, tid48);
 
 		key_hashes_out[ulen] = kh;
-		HnswScreenPrefetchTagsFromHash(kh);
+		HnswDistFilterPrefetchTagsFromHash(kh);
 	}
 	else if (collect_batch_meta)
 	{
@@ -185,8 +185,8 @@ HnswCollectUnvisitedFromNeighborImpl(BlockNumber neighborPage, OffsetNumber neig
 									 BlockNumber *batch_blocknums,
 									 uint16 *linp_offs,
 									 bool collect_calico_prefetch,
-									 uint64 screen_rel_hash,
-									 bool screen_active,
+									 uint64 dist_filter_rel_hash,
+									 bool dist_filter_active,
 									 uint64 *key_hashes_out)
 {
 	uint64		tids48[HNSW_MAX_M * 2];
@@ -343,7 +343,7 @@ have_tids:
 									  collect_batch_meta, batch_blocknums,
 									  linp_offs, collect_calico_prefetch,
 									  support, &prev_pref_blk,
-									  screen_rel_hash, screen_active,
+									  dist_filter_rel_hash, dist_filter_active,
 									  key_hashes_out);
 			}
 		}
@@ -388,7 +388,7 @@ have_tids:
 									  collect_batch_meta, batch_blocknums,
 									  linp_offs, collect_calico_prefetch,
 									  support, &prev_pref_blk,
-									  screen_rel_hash, screen_active,
+									  dist_filter_rel_hash, dist_filter_active,
 									  key_hashes_out);
 				}
 			}

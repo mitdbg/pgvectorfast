@@ -6,7 +6,7 @@
 #include "fmgr.h"
 #include "hnsw.h"
 #include "hnswio.h"
-#include "hnswscreen.h"
+#include "hnswdistfilter.h"
 #include "hnswsearch.h"
 #include "sparsevec.h"
 #include "storage/bufmgr.h"
@@ -1175,16 +1175,16 @@ HnswLoadUnvisitedBody(BlockNumber neighborPage, OffsetNumber neighborOffno,
 					  CalicoOptimisticSlot *slots_out, Size tuple_prefetch_bytes,
 					  Size min_valid_bytes, HnswElementTuple *etups_out,
 					  uint16 *etup_limits_out, CalicoAsyncBatch **batch_out_ptr,
-					  uint64 screen_rel_hash, bool screen_active,
+					  uint64 dist_filter_rel_hash, bool dist_filter_active,
 					  uint64 *key_hashes_out)
 {
 	bool		use_prefetch = (calico_enable_optimistic_reads &&
 								hnsw_enable_prefetch &&
 								calico_is_active() && !RelationUsesLocalBuffers(index));
-	const bool	use_screen = (screen_active && use_prefetch && lc == 0 &&
+	const bool	use_dist_filter = (dist_filter_active && use_prefetch && lc == 0 &&
 							  tuple_prefetch_bytes > 2048 &&
-							  hnsw_enable_screening && hnsw_screen_tags != NULL &&
-							  hnsw_screen_cpu_ok && key_hashes_out != NULL);
+							  hnsw_enable_dist_filter && hnsw_dist_filter_tags != NULL &&
+							  hnsw_dist_filter_cpu_ok && key_hashes_out != NULL);
 	BlockNumber batch_blocknums[HNSW_MAX_M * 2];
 	uint16		linp_offs[HNSW_MAX_M * 2];
 	int			ulen = 0;
@@ -1198,14 +1198,14 @@ HnswLoadUnvisitedBody(BlockNumber neighborPage, OffsetNumber neighborOffno,
 
 	if (!HnswCollectUnvisitedFromNeighborImpl(neighborPage, neighborOffno, level, version,
 											  NULL, unvisited, &ulen, v, index, support,
-											  m, lm, lc, use_prefetch && !use_screen,
+											  m, lm, lc, use_prefetch && !use_dist_filter,
 											  batch_blocknums, linp_offs,
-											  !use_screen, screen_rel_hash,
-											  use_screen, key_hashes_out))
+											  !use_dist_filter, dist_filter_rel_hash,
+											  use_dist_filter, key_hashes_out))
 		return;
 
 	*unvisitedLength = ulen;
-	if (use_screen)
+	if (use_dist_filter)
 		return;
 
 	if (likely(use_prefetch && ulen > 0))
@@ -1345,7 +1345,7 @@ HnswLoadUnvisitedRaw(BlockNumber neighborPage, OffsetNumber neighborOffno,
 }
 
 pg_noinline void
-HnswLoadUnvisitedScreened(BlockNumber neighborPage, OffsetNumber neighborOffno,
+HnswLoadUnvisitedDistFiltered(BlockNumber neighborPage, OffsetNumber neighborOffno,
 						  uint8 level, uint8 version,
 						  HnswUnvisited * unvisited, int *unvisitedLength,
 						  visited_hash * v, Relation index, HnswSupport * support,
@@ -1353,14 +1353,14 @@ HnswLoadUnvisitedScreened(BlockNumber neighborPage, OffsetNumber neighborOffno,
 						  CalicoOptimisticSlot *slots_out, Size tuple_prefetch_bytes,
 						  Size min_valid_bytes, HnswElementTuple *etups_out,
 						  uint16 *etup_limits_out, CalicoAsyncBatch **batch_out_ptr,
-						  uint64 screen_rel_hash, bool screen_active,
+						  uint64 dist_filter_rel_hash, bool dist_filter_active,
 						  uint64 *key_hashes_out)
 {
 	HnswLoadUnvisitedBody(neighborPage, neighborOffno, level, version,
 						  unvisited, unvisitedLength, v, index, support,
 						  m, lm, lc, slots_out, tuple_prefetch_bytes,
 						  min_valid_bytes, etups_out, etup_limits_out,
-						  batch_out_ptr, screen_rel_hash, screen_active,
+						  batch_out_ptr, dist_filter_rel_hash, dist_filter_active,
 						  key_hashes_out);
 }
 

@@ -11,7 +11,7 @@
 #include "commands/vacuum.h"
 #include "fmgr.h"
 #include "hnsw.h"
-#include "hnswscreen.h"
+#include "hnswdistfilter.h"
 #include "miscadmin.h"
 #include "nodes/pg_list.h"
 #include "storage/lwlock.h"
@@ -116,13 +116,13 @@ HnswInit(void)
 							 &hnsw_enable_prefetch,
 							 true, PGC_USERSET, 0, NULL, NULL, NULL);
 
-	DefineCustomBoolVariable("hnsw.enable_screening", "Enables 3-stage 4-bit RaBitQ screening cache for high-dimensional HNSW search",
-							 NULL, &hnsw_enable_screening,
+	DefineCustomBoolVariable("hnsw.enable_dist_filter", "Enables 3-stage 4-bit RaBitQ distance filter cache for high-dimensional HNSW search",
+							 NULL, &hnsw_enable_dist_filter,
 							 true, PGC_USERSET, 0, NULL, NULL, NULL);
 
 	if (process_shared_preload_libraries_in_progress)
-		DefineCustomIntVariable("hnsw.screen_cache_mb", "Shared memory budget in MB for HNSW screening cache (-1 = auto)",
-								NULL, &hnsw_screen_cache_mb,
+		DefineCustomIntVariable("hnsw.dist_filter_cache_mb", "Shared memory budget in MB for HNSW distance filter cache (-1 = auto)",
+								NULL, &hnsw_dist_filter_cache_mb,
 								-1, -1, 1024, PGC_POSTMASTER, 0, NULL, NULL, NULL);
 
 	MarkGUCPrefixReserved("hnsw");

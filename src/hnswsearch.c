@@ -2,7 +2,7 @@
 #include "postgres.h"
 
 #include "hnswio.h"
-#include "hnswscreen.h"
+#include "hnswdistfilter.h"
 #include "hnswsearch.h"
 #include "lib/pairingheap.h"
 #include "nodes/pg_list.h"
@@ -421,9 +421,9 @@ HnswFinishPipePrefetch(const char *buf_blocks, CalicoReadHandle *read_handle,
 	}
 }
 
-#ifdef HNSW_SCREEN_CAN_AVX2
-static pg_noinline HNSW_SCREEN_TARGET_AVX2 void
-HnswVerifyScreenedCandidates(HnswQuery *q, int ef, int lc, int m, int lm,
+#ifdef HNSW_DIST_FILTER_CAN_AVX2
+static pg_noinline HNSW_DIST_FILTER_TARGET_AVX2 void
+HnswVerifyDistFilteredCandidates(HnswQuery *q, int ef, int lc, int m, int lm,
 							 Relation index, HnswSupport *support,
 							 const HnswUnvisited *unvisited, int unvisitedLength,
 							 CalicoOptimisticSlot *unvisited_slots,
@@ -431,7 +431,7 @@ HnswVerifyScreenedCandidates(HnswQuery *q, int ef, int lc, int m, int lm,
 							 const Vector *queryVec, Size optVecSize,
 							 Size optPrefetchBytes, Size minValidBytes,
 							 const char *buf_blocks, CalicoReadHandle *read_handle,
-							 bool doPipe, const HnswScreenQuery *sq,
+							 bool doPipe, const HnswDistFilterQuery *sq,
 							 int32 *slot_idxs, const uint8 *verify_idxs, int n_verify,
 							 BlockNumber p0_page, OffsetNumber p0_off,
 							 uint8 p0_level, int p0_stage, int p0_at_i, uint32 p0_buf_id,
@@ -593,7 +593,7 @@ HnswVerifyScreenedCandidates(HnswQuery *q, int ef, int lc, int m, int lm,
 					{
 						const ItemPointerData *indextid = &unvisited[idx].indextid;
 
-						HnswScreenInsert(sq,
+						HnswDistFilterInsert(sq,
 										 ItemPointerGetBlockNumber(indextid),
 										 ItemPointerGetOffsetNumber(indextid),
 										 unvisited_slots[idx].entry_ptr,
@@ -671,7 +671,7 @@ HnswVerifyScreenedCandidates(HnswQuery *q, int ef, int lc, int m, int lm,
 						CalicoFramePageBase(buf_blocks, unvisited_slots[idx].frame_id),
 						offno, minValidBytes);
 				if (etup_ins != NULL)
-					HnswScreenInsert(sq, blkno, offno,
+					HnswDistFilterInsert(sq, blkno, offno,
 									 unvisited_slots[idx].entry_ptr,
 									 unvisited_slots[idx].version,
 									 etup_ins->data.x);
@@ -719,7 +719,7 @@ HnswVerifyScreenedCandidates(HnswQuery *q, int ef, int lc, int m, int lm,
 						   p0_page, p0_off, p0_level, p0_stage, p0_at_i, p0_buf_id);
 }
 
-#define HNSW_DEFINE_SCREENED_RESIDENT(FN_NAME, ATTR, TRY_B3_FN, TRY_B2_FN, TRY_LO_FN) \
+#define HNSW_DEFINE_DIST_FILTERED_RESIDENT(FN_NAME, ATTR, TRY_B3_FN, TRY_B2_FN, TRY_LO_FN) \
 static pg_noinline ATTR void \
 FN_NAME(HnswQuery *q, int ef, int lc, int m, int lm, \
 		Relation index, HnswSupport *support, \
@@ -729,7 +729,7 @@ FN_NAME(HnswQuery *q, int ef, int lc, int m, int lm, \
 		const Vector *queryVec, Size optVecSize, \
 		Size optPrefetchBytes, Size minValidBytes, \
 		const char *buf_blocks, CalicoReadHandle *read_handle, \
-		bool doPipe, const HnswScreenQuery *sq, const uint64 *key_hashes, \
+		bool doPipe, const HnswDistFilterQuery *sq, const uint64 *key_hashes, \
 		BlockNumber p0_page, OffsetNumber p0_off, \
 		uint8 p0_level, int p0_stage, int p0_at_i, uint32 p0_buf_id, \
 		HnswFastCand **c_heap_ptr, int *clen_ptr, \
@@ -739,8 +739,8 @@ FN_NAME(HnswQuery *q, int ef, int lc, int m, int lm, \
 	int32		slot_idxs[HNSW_MAX_M * 2]; \
 	uint8		hit_idxs[HNSW_MAX_M * 2]; \
 	uint8		verify_idxs[HNSW_MAX_M * 2]; \
-	HnswScreenStage1State b2_cands[HNSW_MAX_M * 2]; \
-	HnswScreenStage1State lo2_cands[HNSW_MAX_M * 2]; \
+	HnswDistFilterStage1State b2_cands[HNSW_MAX_M * 2]; \
+	HnswDistFilterStage1State lo2_cands[HNSW_MAX_M * 2]; \
 	int			n_hits = 0; \
 	int			n_b2 = 0; \
 	int			n_lo2 = 0; \
@@ -749,13 +749,13 @@ FN_NAME(HnswQuery *q, int ef, int lc, int m, int lm, \
 	for (int j = 0; j < unvisitedLength; j++) \
 	{ \
 		uint64		kh = key_hashes[j]; \
-		uint64		tag = HnswScreenTag64FromHash(kh, 0); \
-		int32		sidx = HnswScreenLookupFromHashAvx2(kh, tag); \
+		uint64		tag = HnswDistFilterTag64FromHash(kh, 0); \
+		int32		sidx = HnswDistFilterLookupFromHashAvx2(kh, tag); \
 		slot_idxs[j] = sidx; \
 		if (can_prune && sidx >= 0) \
 		{ \
 			hit_idxs[n_hits++] = (uint8) j; \
-			HnswScreenPrefetchSlotHeader(sidx); \
+			HnswDistFilterPrefetchSlotHeader(sidx); \
 		} \
 		else \
 		{ \
@@ -771,17 +771,17 @@ FN_NAME(HnswQuery *q, int ef, int lc, int m, int lm, \
 			0.5f * (sq->norm2_q - (float) w_heap[0].distance) : \
 			-(float) w_heap[0].distance; \
 		for (int k = 0; k < prime_s; k++) \
-			HnswScreenPrefetchSlotB3(slot_idxs[hit_idxs[k]]); \
+			HnswDistFilterPrefetchSlotB3(slot_idxs[hit_idxs[k]]); \
 		for (int k = 0; k < n_hits; k++) \
 		{ \
 			int			j = (int) hit_idxs[k]; \
 			const ItemPointerData *tid = &unvisited[j].indextid; \
 			BlockNumber blkno = ItemPointerGetBlockNumber(tid); \
 			OffsetNumber offno = ItemPointerGetOffsetNumber(tid); \
-			HnswScreenStage1State st; \
+			HnswDistFilterStage1State st; \
 			int			res; \
 			if (k + 3 < n_hits) \
-				HnswScreenPrefetchSlotB3(slot_idxs[hit_idxs[k + 3]]); \
+				HnswDistFilterPrefetchSlotB3(slot_idxs[hit_idxs[k + 3]]); \
 			res = TRY_B3_FN(sq, slot_idxs[j], blkno, offno, half_q_minus_max, &st); \
 			if (res == 3) \
 			{ \
@@ -789,7 +789,7 @@ FN_NAME(HnswQuery *q, int ef, int lc, int m, int lm, \
 				st.cand_idx = (uint8) j; \
 				st.blkno = blkno; \
 				b2_cands[n_b2++] = st; \
-				HnswScreenPrefetchSlotB2(slot_idxs[j]); \
+				HnswDistFilterPrefetchSlotB2(slot_idxs[j]); \
 			} \
 			else if (res != 1) \
 			{ \
@@ -801,13 +801,13 @@ FN_NAME(HnswQuery *q, int ef, int lc, int m, int lm, \
 		} \
 		for (int k = 0; k < n_b2; k++) \
 		{ \
-			HnswScreenStage1State *st = &b2_cands[k]; \
+			HnswDistFilterStage1State *st = &b2_cands[k]; \
 			int			j = (int) st->cand_idx; \
 			int			res = TRY_B2_FN(sq, st, half_q_minus_max); \
 			if (res == 3) \
 			{ \
 				lo2_cands[n_lo2++] = *st; \
-				HnswScreenPrefetchSlotLo2(st->slot_idx); \
+				HnswDistFilterPrefetchSlotLo2(st->slot_idx); \
 			} \
 			else if (res != 1) \
 			{ \
@@ -819,7 +819,7 @@ FN_NAME(HnswQuery *q, int ef, int lc, int m, int lm, \
 		} \
 		for (int k = 0; k < n_lo2; k++) \
 		{ \
-			const HnswScreenStage1State *st = &lo2_cands[k]; \
+			const HnswDistFilterStage1State *st = &lo2_cands[k]; \
 			int			j = (int) st->cand_idx; \
 			bool		keep = true; \
 			bool		eval_ok = TRY_LO_FN(sq, st, half_q_minus_max, &keep); \
@@ -833,7 +833,7 @@ FN_NAME(HnswQuery *q, int ef, int lc, int m, int lm, \
 		} \
 	} \
 	if (n_verify > 0) \
-		HnswVerifyScreenedCandidates(q, ef, lc, m, lm, index, support, \
+		HnswVerifyDistFilteredCandidates(q, ef, lc, m, lm, index, support, \
 									 unvisited, unvisitedLength, unvisited_slots, \
 									 cand_etups, cand_limits, \
 									 queryVec, optVecSize, \
@@ -848,8 +848,8 @@ FN_NAME(HnswQuery *q, int ef, int lc, int m, int lm, \
 							   p0_page, p0_off, p0_level, p0_stage, p0_at_i, p0_buf_id); \
 }
 
-HNSW_DEFINE_SCREENED_RESIDENT(HnswScoreDiskFastResidentScreenedAvx2, HNSW_SCREEN_TARGET_AVX2, HnswScreenTryEvalB3Avx2, HnswScreenTryEvalB2Avx2, HnswScreenTryEvalLoAvx2)
-HNSW_DEFINE_SCREENED_RESIDENT(HnswScoreDiskFastResidentScreenedVnni, HNSW_SCREEN_TARGET_VNNI, HnswScreenTryEvalB3Vnni, HnswScreenTryEvalB2Vnni, HnswScreenTryEvalLoVnni)
+HNSW_DEFINE_DIST_FILTERED_RESIDENT(HnswScoreDiskFastResidentDistFilteredAvx2, HNSW_DIST_FILTER_TARGET_AVX2, HnswDistFilterTryEvalB3Avx2, HnswDistFilterTryEvalB2Avx2, HnswDistFilterTryEvalLoAvx2)
+HNSW_DEFINE_DIST_FILTERED_RESIDENT(HnswScoreDiskFastResidentDistFilteredVnni, HNSW_DIST_FILTER_TARGET_VNNI, HnswDistFilterTryEvalB3Vnni, HnswDistFilterTryEvalB2Vnni, HnswDistFilterTryEvalLoVnni)
 #endif
 
 static pg_attribute_always_inline void
@@ -1190,7 +1190,7 @@ HnswSearchLayerDiskFastCore(char *base, HnswQuery * q, List *ep,
 							 !RelationUsesLocalBuffers(index));
 	CalicoReadHandle *const read_handle = optActive ? &support->read_handle : NULL;
 	const char *const buf_blocks = BufferBlocks;
-	HnswScreenQuery sq;
+	HnswDistFilterQuery sq;
 	Size		rawPrefetchBytes;
 	Size		minValidBytes;
 	bool		doStepPrefetch;
@@ -1234,7 +1234,7 @@ HnswSearchLayerDiskFastCore(char *base, HnswQuery * q, List *ep,
 	sq.active = false;
 	if (lc == 0 && optActive && doStepPrefetch && queryVec != NULL &&
 		optPrefetchBytes > 2048)
-		HnswScreenPrepareQuery(&sq,
+		HnswDistFilterPrepareQuery(&sq,
 							   index->rd_locator.dbOid,
 							   index->rd_locator.relNumber,
 							   (support->vectorDistance == HNSW_VECTOR_DISTANCE_L2),
@@ -1364,10 +1364,10 @@ HnswSearchLayerDiskFastCore(char *base, HnswQuery * q, List *ep,
 			p0_stage = 1;
 		}
 
-#ifdef HNSW_SCREEN_CAN_AVX2
+#ifdef HNSW_DIST_FILTER_CAN_AVX2
 		if (sq.active && doStepPrefetch && canOptDistance &&
-			queryVec != NULL && hnsw_screen_cpu_ok)
-			HnswLoadUnvisitedScreened(c.neighborPage, c.neighborOffno, c.level, c.version,
+			queryVec != NULL && hnsw_dist_filter_cpu_ok)
+			HnswLoadUnvisitedDistFiltered(c.neighborPage, c.neighborOffno, c.level, c.version,
 									  unvisited, &unvisitedLength, v, index, support,
 									  m, lm, lc, unvisited_slots,
 									  rawPrefetchBytes, minValidBytes,
@@ -1390,12 +1390,12 @@ HnswSearchLayerDiskFastCore(char *base, HnswQuery * q, List *ep,
 
 		if (likely(async_batch == NULL || !async_batch->active))
 		{
-#ifdef HNSW_SCREEN_CAN_AVX2
+#ifdef HNSW_DIST_FILTER_CAN_AVX2
 			if (sq.active && doStepPrefetch && canOptDistance &&
-				queryVec != NULL && unvisitedLength > 0 && hnsw_screen_cpu_ok)
+				queryVec != NULL && unvisitedLength > 0 && hnsw_dist_filter_cpu_ok)
 			{
-				if (hnsw_screen_cpu_vnni)
-					HnswScoreDiskFastResidentScreenedVnni(q, ef, lc, m, lm, index, support,
+				if (hnsw_dist_filter_cpu_vnni)
+					HnswScoreDiskFastResidentDistFilteredVnni(q, ef, lc, m, lm, index, support,
 														  unvisited, unvisitedLength, unvisited_slots,
 														  cand_etups, cand_limits,
 														  queryVec, optVecSize,
@@ -1407,7 +1407,7 @@ HnswSearchLayerDiskFastCore(char *base, HnswQuery * q, List *ep,
 														  &c_heap, &clen, &ccap, &c_on_stack,
 														  w_heap, &wlen);
 				else
-					HnswScoreDiskFastResidentScreenedAvx2(q, ef, lc, m, lm, index, support,
+					HnswScoreDiskFastResidentDistFilteredAvx2(q, ef, lc, m, lm, index, support,
 														  unvisited, unvisitedLength, unvisited_slots,
 														  cand_etups, cand_limits,
 														  queryVec, optVecSize,

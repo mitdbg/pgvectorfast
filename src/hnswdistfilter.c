@@ -1,63 +1,63 @@
-/* Lockless blk_gen + Calico-validated 3-stage [b3 | b2 | lo2] 4-bit RaBitQ screening cache. */
+/* Lockless blk_gen + Calico-validated 3-stage [b3 | b2 | lo2] 4-bit RaBitQ distance filter cache. */
 #include "postgres.h"
 
 #include <math.h>
 
 #include "calico_internal.h"
-#include "hnswscreen.h"
+#include "hnswdistfilter.h"
 #include "vector_simd.h"
 #include "miscadmin.h"
 #include "storage/bufmgr.h"
 #include "storage/ipc.h"
 #include "storage/shmem.h"
 
-StaticAssertDecl(sizeof(HnswScreenBucketTags) == 64,
-				 "HnswScreenBucketTags must occupy one 64B cache line");
-StaticAssertDecl(sizeof(HnswScreenSlot) == 832,
-				 "HnswScreenSlot must be 832B (13 cache lines)");
+StaticAssertDecl(sizeof(HnswDistFilterBucketTags) == 64,
+				 "HnswDistFilterBucketTags must occupy one 64B cache line");
+StaticAssertDecl(sizeof(HnswDistFilterSlot) == 832,
+				 "HnswDistFilterSlot must be 832B (13 cache lines)");
 
-bool		hnsw_enable_screening = true;
-int			hnsw_screen_cache_mb = -1;
-bool		hnsw_screen_cpu_ok = false;
-bool		hnsw_screen_cpu_vnni = false;
-HnswScreenBucketTags *hnsw_screen_tags = NULL;
-HnswScreenSlot *hnsw_screen_slots = NULL;
-pg_atomic_uint64 *hnsw_screen_blk_gen = NULL;
-uint32		hnsw_screen_bucket_mask = 0;
+bool		hnsw_enable_dist_filter = true;
+int			hnsw_dist_filter_cache_mb = -1;
+bool		hnsw_dist_filter_cpu_ok = false;
+bool		hnsw_dist_filter_cpu_vnni = false;
+HnswDistFilterBucketTags *hnsw_dist_filter_tags = NULL;
+HnswDistFilterSlot *hnsw_dist_filter_slots = NULL;
+pg_atomic_uint64 *hnsw_dist_filter_blk_gen = NULL;
+uint32		hnsw_dist_filter_bucket_mask = 0;
 
-static float hnsw_screen_signs[2][HNSW_SCREEN_MAX_DIM];
-static bool hnsw_screen_signs_ready = false;
+static float hnsw_dist_filter_signs[2][HNSW_DIST_FILTER_MAX_DIM];
+static bool hnsw_dist_filter_signs_ready = false;
 
 static void
-HnswScreenEnsureSigns(void)
+HnswDistFilterEnsureSigns(void)
 {
 	uint64		s0 = UINT64CONST(0x9e3779b97f4a7c15);
 	uint64		s1 = UINT64CONST(0xbf58476d1ce4e5b9);
 	int			i;
 
-	if (likely(hnsw_screen_signs_ready))
+	if (likely(hnsw_dist_filter_signs_ready))
 		return;
 
-	for (i = 0; i < HNSW_SCREEN_MAX_DIM; i++)
+	for (i = 0; i < HNSW_DIST_FILTER_MAX_DIM; i++)
 	{
-		s0 = hnsw_screen_mix64(s0 + (uint64) i);
-		s1 = hnsw_screen_mix64(s1 + (uint64) i);
-		hnsw_screen_signs[0][i] = (s0 & 1ULL) ? 1.0f : -1.0f;
-		hnsw_screen_signs[1][i] = (s1 & 1ULL) ? 1.0f : -1.0f;
+		s0 = hnsw_dist_filter_mix64(s0 + (uint64) i);
+		s1 = hnsw_dist_filter_mix64(s1 + (uint64) i);
+		hnsw_dist_filter_signs[0][i] = (s0 & 1ULL) ? 1.0f : -1.0f;
+		hnsw_dist_filter_signs[1][i] = (s1 & 1ULL) ? 1.0f : -1.0f;
 	}
 	pg_write_barrier();
-	hnsw_screen_signs_ready = true;
+	hnsw_dist_filter_signs_ready = true;
 }
 
 static uint32
-HnswScreenResolveBuckets(void)
+HnswDistFilterResolveBuckets(void)
 {
 	uint32		buckets = 0;
 
-	if (!hnsw_enable_screening || hnsw_screen_cache_mb == 0)
+	if (!hnsw_enable_dist_filter || hnsw_dist_filter_cache_mb == 0)
 		return 0;
 
-	if (hnsw_screen_cache_mb < 0)
+	if (hnsw_dist_filter_cache_mb < 0)
 	{
 		Size		buf_bytes = (Size) NBuffers * (Size) BLCKSZ;
 
@@ -70,9 +70,9 @@ HnswScreenResolveBuckets(void)
 	}
 
 	{
-		Size		budget = (Size) hnsw_screen_cache_mb << 20;
-		Size		per_bucket = sizeof(HnswScreenBucketTags) +
-			HNSW_SCREEN_WAYS * sizeof(HnswScreenSlot);
+		Size		budget = (Size) hnsw_dist_filter_cache_mb << 20;
+		Size		per_bucket = sizeof(HnswDistFilterBucketTags) +
+			HNSW_DIST_FILTER_WAYS * sizeof(HnswDistFilterSlot);
 
 		buckets = 64U;
 		while ((Size) (buckets * 2U) * per_bucket <= budget && buckets < (1U << 20))
@@ -84,79 +84,79 @@ HnswScreenResolveBuckets(void)
 }
 
 Size
-HnswScreenShmemSize(void)
+HnswDistFilterShmemSize(void)
 {
-	uint32		buckets = HnswScreenResolveBuckets();
+	uint32		buckets = HnswDistFilterResolveBuckets();
 	Size		sz = 0;
 
 	if (buckets == 0)
 		return 0;
 
 	sz = MAXALIGN(64);
-	sz = add_size(sz, mul_size((Size) buckets, sizeof(HnswScreenBucketTags)));
-	sz = add_size(sz, mul_size((Size) buckets * HNSW_SCREEN_WAYS, sizeof(HnswScreenSlot)));
-	sz = add_size(sz, mul_size((Size) HNSW_SCREEN_BLKGEN_BUCKETS, sizeof(pg_atomic_uint64)));
+	sz = add_size(sz, mul_size((Size) buckets, sizeof(HnswDistFilterBucketTags)));
+	sz = add_size(sz, mul_size((Size) buckets * HNSW_DIST_FILTER_WAYS, sizeof(HnswDistFilterSlot)));
+	sz = add_size(sz, mul_size((Size) HNSW_DIST_FILTER_BLKGEN_BUCKETS, sizeof(pg_atomic_uint64)));
 	return sz;
 }
 
 void
-HnswScreenShmemRequest(void)
+HnswDistFilterShmemRequest(void)
 {
-	Size		sz = HnswScreenShmemSize();
+	Size		sz = HnswDistFilterShmemSize();
 
 	if (sz > 0)
 		RequestAddinShmemSpace(sz);
 }
 
 void
-HnswScreenShmemStartup(void)
+HnswDistFilterShmemStartup(void)
 {
 	Size		sz;
 	bool		found;
 	char	   *base;
 	uint32		buckets;
 
-#ifdef HNSW_SCREEN_CAN_AVX2
-	hnsw_screen_cpu_ok = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
-	hnsw_screen_cpu_vnni = hnsw_screen_cpu_ok && __builtin_cpu_supports("avxvnni");
+#ifdef HNSW_DIST_FILTER_CAN_AVX2
+	hnsw_dist_filter_cpu_ok = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+	hnsw_dist_filter_cpu_vnni = hnsw_dist_filter_cpu_ok && __builtin_cpu_supports("avxvnni");
 #else
-	hnsw_screen_cpu_ok = false;
-	hnsw_screen_cpu_vnni = false;
+	hnsw_dist_filter_cpu_ok = false;
+	hnsw_dist_filter_cpu_vnni = false;
 #endif
-	HnswScreenEnsureSigns();
+	HnswDistFilterEnsureSigns();
 
-	buckets = HnswScreenResolveBuckets();
-	sz = HnswScreenShmemSize();
-	if (buckets == 0 || sz == 0 || !hnsw_screen_cpu_ok)
+	buckets = HnswDistFilterResolveBuckets();
+	sz = HnswDistFilterShmemSize();
+	if (buckets == 0 || sz == 0 || !hnsw_dist_filter_cpu_ok)
 	{
-		hnsw_screen_tags = NULL;
-		hnsw_screen_slots = NULL;
-		hnsw_screen_blk_gen = NULL;
-		hnsw_screen_bucket_mask = 0;
+		hnsw_dist_filter_tags = NULL;
+		hnsw_dist_filter_slots = NULL;
+		hnsw_dist_filter_blk_gen = NULL;
+		hnsw_dist_filter_bucket_mask = 0;
 		return;
 	}
 
-	base = (char *) ShmemInitStruct("hnsw screen cache", sz, &found);
+	base = (char *) ShmemInitStruct("hnsw dist filter cache", sz, &found);
 	base = (char *) (((uintptr_t) base + 63U) & ~(uintptr_t) 63U);
-	hnsw_screen_tags = (HnswScreenBucketTags *) base;
-	hnsw_screen_slots = (HnswScreenSlot *) (base + (Size) buckets * sizeof(HnswScreenBucketTags));
-	hnsw_screen_blk_gen = (pg_atomic_uint64 *) (
-		(char *) hnsw_screen_slots +
-		(Size) buckets * HNSW_SCREEN_WAYS * sizeof(HnswScreenSlot));
-	hnsw_screen_bucket_mask = buckets - 1U;
+	hnsw_dist_filter_tags = (HnswDistFilterBucketTags *) base;
+	hnsw_dist_filter_slots = (HnswDistFilterSlot *) (base + (Size) buckets * sizeof(HnswDistFilterBucketTags));
+	hnsw_dist_filter_blk_gen = (pg_atomic_uint64 *) (
+		(char *) hnsw_dist_filter_slots +
+		(Size) buckets * HNSW_DIST_FILTER_WAYS * sizeof(HnswDistFilterSlot));
+	hnsw_dist_filter_bucket_mask = buckets - 1U;
 
 	if (!found)
 	{
-		memset(hnsw_screen_tags, 0, (Size) buckets * sizeof(HnswScreenBucketTags));
-		memset(hnsw_screen_slots, 0, (Size) buckets * HNSW_SCREEN_WAYS * sizeof(HnswScreenSlot));
-		memset(hnsw_screen_blk_gen, 0, (Size) HNSW_SCREEN_BLKGEN_BUCKETS * sizeof(pg_atomic_uint64));
+		memset(hnsw_dist_filter_tags, 0, (Size) buckets * sizeof(HnswDistFilterBucketTags));
+		memset(hnsw_dist_filter_slots, 0, (Size) buckets * HNSW_DIST_FILTER_WAYS * sizeof(HnswDistFilterSlot));
+		memset(hnsw_dist_filter_blk_gen, 0, (Size) HNSW_DIST_FILTER_BLKGEN_BUCKETS * sizeof(pg_atomic_uint64));
 	}
 }
 
-#ifdef HNSW_SCREEN_CAN_AVX2
-HNSW_SCREEN_TARGET_AVX2
+#ifdef HNSW_DIST_FILTER_CAN_AVX2
+HNSW_DIST_FILTER_TARGET_AVX2
 static inline void
-HnswScreenFwht64Avx2(float *blk)
+HnswDistFilterFwht64Avx2(float *blk)
 {
 	const __m256 scale = _mm256_set1_ps(0.125f);
 	const __m256 sign4 = _mm256_castsi256_ps(_mm256_setr_epi32(
@@ -215,32 +215,32 @@ HnswScreenFwht64Avx2(float *blk)
 	_mm256_storeu_ps(blk + 56, t7);
 }
 
-HNSW_SCREEN_TARGET_AVX2
+HNSW_DIST_FILTER_TARGET_AVX2
 static inline void
-HnswScreenRotateVecAvx2(int dim, const float *in, float *out, int nchunks)
+HnswDistFilterRotateVecAvx2(int dim, const float *in, float *out, int nchunks)
 {
 	int			nblocks = nchunks << 1;
 	int			padded = nchunks << 7;
-	float		tmp[HNSW_SCREEN_MAX_DIM];
+	float		tmp[HNSW_DIST_FILTER_MAX_DIM];
 	int			i;
 	int			b;
 
-	HnswScreenEnsureSigns();
+	HnswDistFilterEnsureSigns();
 
 	for (i = 0; i + 8 <= dim; i += 8)
 	{
 		__m256		v = _mm256_mul_ps(_mm256_loadu_ps(in + i),
-									_mm256_loadu_ps(&hnsw_screen_signs[0][i]));
+									_mm256_loadu_ps(&hnsw_dist_filter_signs[0][i]));
 
 		_mm256_storeu_ps(tmp + i, v);
 	}
 	for (; i < dim; i++)
-		tmp[i] = in[i] * hnsw_screen_signs[0][i];
+		tmp[i] = in[i] * hnsw_dist_filter_signs[0][i];
 	for (; i < padded; i++)
 		tmp[i] = 0.0f;
 
 	for (b = 0; b < nblocks; b++)
-		HnswScreenFwht64Avx2(&tmp[b << 6]);
+		HnswDistFilterFwht64Avx2(&tmp[b << 6]);
 
 	for (b = 0; b < nblocks; b++)
 	{
@@ -253,24 +253,24 @@ HnswScreenRotateVecAvx2(int dim, const float *in, float *out, int nchunks)
 	for (i = 0; i + 8 <= padded; i += 8)
 	{
 		__m256		v = _mm256_mul_ps(_mm256_loadu_ps(out + i),
-									_mm256_loadu_ps(&hnsw_screen_signs[1][i]));
+									_mm256_loadu_ps(&hnsw_dist_filter_signs[1][i]));
 
 		_mm256_storeu_ps(out + i, v);
 	}
 
 	for (b = 0; b < nblocks; b++)
-		HnswScreenFwht64Avx2(&out[b << 6]);
+		HnswDistFilterFwht64Avx2(&out[b << 6]);
 }
 
-static pg_noinline HNSW_SCREEN_TARGET_AVX2 void
-HnswScreenPrepareQueryAvx2(HnswScreenQuery *sq,
+static pg_noinline HNSW_DIST_FILTER_TARGET_AVX2 void
+HnswDistFilterPrepareQueryAvx2(HnswDistFilterQuery *sq,
 						   Oid dbOid, RelFileNumber relNode,
 						   bool is_l2, const Vector *queryVec)
 {
 	int			dim;
 	int			nchunks;
 	int			padded;
-	float		q_rot[HNSW_SCREEN_MAX_DIM];
+	float		q_rot[HNSW_DIST_FILTER_MAX_DIM];
 	__m256		vnorm = _mm256_setzero_ps();
 	float		norm2 = 0.0f;
 	__m256		vmax;
@@ -287,13 +287,13 @@ HnswScreenPrepareQueryAvx2(HnswScreenQuery *sq,
 	int32		tmpi[8];
 
 	sq->active = false;
-	if (!hnsw_enable_screening || !hnsw_screen_cpu_ok ||
-		hnsw_screen_tags == NULL || hnsw_screen_slots == NULL ||
+	if (!hnsw_enable_dist_filter || !hnsw_dist_filter_cpu_ok ||
+		hnsw_dist_filter_tags == NULL || hnsw_dist_filter_slots == NULL ||
 		queryVec == NULL)
 		return;
 
 	dim = queryVec->dim;
-	if (dim < HNSW_SCREEN_MIN_DIM || dim > HNSW_SCREEN_MAX_DIM)
+	if (dim < HNSW_DIST_FILTER_MIN_DIM || dim > HNSW_DIST_FILTER_MAX_DIM)
 		return;
 
 	for (i = 0; i + 8 <= dim; i += 8)
@@ -316,7 +316,7 @@ HnswScreenPrepareQueryAvx2(HnswScreenQuery *sq,
 
 	nchunks = (dim + 127) >> 7;
 	padded = nchunks << 7;
-	HnswScreenRotateVecAvx2(dim, queryVec->x, q_rot, nchunks);
+	HnswDistFilterRotateVecAvx2(dim, queryVec->x, q_rot, nchunks);
 
 	vmax = _mm256_setzero_ps();
 	for (i = 0; i < padded; i += 8)
@@ -341,12 +341,12 @@ HnswScreenPrepareQueryAvx2(HnswScreenQuery *sq,
 	sq->is_l2 = is_l2;
 	sq->dbOid = dbOid;
 	sq->relNode = relNode;
-	sq->rel_hash = HnswScreenRelHash(dbOid, relNode);
+	sq->rel_hash = HnswDistFilterRelHash(dbOid, relNode);
 	sq->norm2_q = norm2;
 	sq->inv_norm2_q = 1.0f / norm2;
 	sq->q_scale = absmax / 127.0f;
-	sq->ks = HNSW_SCREEN_SIGMA_K;
-	sq->ks2 = HNSW_SCREEN_SIGMA_K * HNSW_SCREEN_SIGMA_K;
+	sq->ks = HNSW_DIST_FILTER_SIGMA_K;
+	sq->ks2 = HNSW_DIST_FILTER_SIGMA_K * HNSW_DIST_FILTER_SIGMA_K;
 	sq->ks2_norm2_q = sq->ks2 * norm2;
 
 	inv_scale = 127.0f / absmax;
@@ -394,9 +394,9 @@ HnswScreenPrepareQueryAvx2(HnswScreenQuery *sq,
 	sq->active = true;
 }
 
-HNSW_SCREEN_TARGET_AVX2
+HNSW_DIST_FILTER_TARGET_AVX2
 static inline __m256i
-HnswScreenQuant32Avx2(const float *p, __m256 vinvd, __m256 *vip, __m256 *vn2,
+HnswDistFilterQuant32Avx2(const float *p, __m256 vinvd, __m256 *vip, __m256 *vn2,
 					  __m256 *vip_hi, __m256 *vn2_hi, __m256 *vip_b3)
 {
 	const __m256 vhalf8 = _mm256_set1_ps(8.0f);
@@ -441,8 +441,8 @@ HnswScreenQuant32Avx2(const float *p, __m256 vinvd, __m256 *vip, __m256 *vn2,
 							_mm256_packs_epi32(u2, u3)), idx_perm);
 }
 
-static pg_noinline HNSW_SCREEN_TARGET_AVX2 void
-HnswScreenInsertAvx2(const HnswScreenQuery *sq,
+static pg_noinline HNSW_DIST_FILTER_TARGET_AVX2 void
+HnswDistFilterInsertAvx2(const HnswDistFilterQuery *sq,
 					 BlockNumber blkno, OffsetNumber offno,
 					 void *entry_ptr, uint64 opt_ver,
 					 const float *x_vec)
@@ -464,8 +464,8 @@ HnswScreenInsertAvx2(const HnswScreenQuery *sq,
 	int			nchunks;
 	int			nchunks1;
 	int			padded;
-	float		x_copy[HNSW_SCREEN_MAX_DIM];
-	float		x_rot[HNSW_SCREEN_MAX_DIM];
+	float		x_copy[HNSW_DIST_FILTER_MAX_DIM];
+	float		x_rot[HNSW_DIST_FILTER_MAX_DIM];
 	float		norm2 = 0.0f;
 	float		sigma;
 	float		inv_delta;
@@ -477,37 +477,37 @@ HnswScreenInsertAvx2(const HnswScreenQuery *sq,
 	float		c;
 	float		c_hi;
 	float		c_b3;
-	HnswScreenSlot *slot;
+	HnswDistFilterSlot *slot;
 	uint64		seq;
-	uint8		b3_local[HNSW_SCREEN_BIT_BYTES];
-	uint8		b2_local[HNSW_SCREEN_BIT_BYTES];
-	uint8		lo_local[HNSW_SCREEN_STAGE_BYTES];
+	uint8		b3_local[HNSW_DIST_FILTER_BIT_BYTES];
+	uint8		b2_local[HNSW_DIST_FILTER_BIT_BYTES];
+	uint8		lo_local[HNSW_DIST_FILTER_STAGE_BYTES];
 	__m256		vnorm = _mm256_setzero_ps();
 	float		tmpf[8];
 	int			i;
 	int			g;
 
-	if (unlikely(!sq->active || hnsw_screen_tags == NULL ||
-				 hnsw_screen_slots == NULL || hnsw_screen_blk_gen == NULL ||
+	if (unlikely(!sq->active || hnsw_dist_filter_tags == NULL ||
+				 hnsw_dist_filter_slots == NULL || hnsw_dist_filter_blk_gen == NULL ||
 				 entry_ptr == NULL))
 		return;
 
-	cur_gen = HnswScreenReadBlkGen(sq->rel_hash, blkno);
+	cur_gen = HnswDistFilterReadBlkGen(sq->rel_hash, blkno);
 	if (unlikely((cur_gen & UINT64CONST(0xFFFF)) != 0))
 		return;
 
-	h = HnswScreenKeyHashFromTid48(sq->rel_hash, ((uint64) blkno << 16) | (uint64) offno);
-	b1 = (uint32) h & hnsw_screen_bucket_mask;
-	b2 = (uint32) (h >> 32) & hnsw_screen_bucket_mask;
-	tag = HnswScreenTag64FromHash(h, 0);
-	fp1 = hnsw_screen_tags[b1].fp;
-	fp2 = hnsw_screen_tags[b2].fp;
+	h = HnswDistFilterKeyHashFromTid48(sq->rel_hash, ((uint64) blkno << 16) | (uint64) offno);
+	b1 = (uint32) h & hnsw_dist_filter_bucket_mask;
+	b2 = (uint32) (h >> 32) & hnsw_dist_filter_bucket_mask;
+	tag = HnswDistFilterTag64FromHash(h, 0);
+	fp1 = hnsw_dist_filter_tags[b1].fp;
+	fp2 = hnsw_dist_filter_tags[b2].fp;
 
-	for (int w = 0; w < HNSW_SCREEN_WAYS; w++)
+	for (int w = 0; w < HNSW_DIST_FILTER_WAYS; w++)
 	{
 		if (fp1[w] == tag)
 		{
-			HnswScreenSlot *cand = &hnsw_screen_slots[(b1 << 3) | (uint32) w];
+			HnswDistFilterSlot *cand = &hnsw_dist_filter_slots[(b1 << 3) | (uint32) w];
 
 			if (cand->dbOid == sq->dbOid && cand->relNode == sq->relNode &&
 				cand->blkno == blkno && cand->offno == offno &&
@@ -526,11 +526,11 @@ HnswScreenInsertAvx2(const HnswScreenQuery *sq,
 	}
 	if (victim < 0 && b2 != b1)
 	{
-		for (int w = 0; w < HNSW_SCREEN_WAYS; w++)
+		for (int w = 0; w < HNSW_DIST_FILTER_WAYS; w++)
 		{
 			if (fp2[w] == tag)
 			{
-				HnswScreenSlot *cand = &hnsw_screen_slots[(b2 << 3) | (uint32) w];
+				HnswDistFilterSlot *cand = &hnsw_dist_filter_slots[(b2 << 3) | (uint32) w];
 
 				if (cand->dbOid == sq->dbOid && cand->relNode == sq->relNode &&
 					cand->blkno == blkno && cand->offno == offno &&
@@ -568,9 +568,9 @@ HnswScreenInsertAvx2(const HnswScreenQuery *sq,
 	}
 	else
 	{
-		for (int w = 0; w < HNSW_SCREEN_WAYS; w++)
+		for (int w = 0; w < HNSW_DIST_FILTER_WAYS; w++)
 		{
-			HnswScreenSlot *cand = &hnsw_screen_slots[(b1 << 3) | (uint32) w];
+			HnswDistFilterSlot *cand = &hnsw_dist_filter_slots[(b1 << 3) | (uint32) w];
 
 			if (cand->dbOid == sq->dbOid && cand->relNode == sq->relNode &&
 				cand->blkno == blkno && cand->offno == offno)
@@ -582,9 +582,9 @@ HnswScreenInsertAvx2(const HnswScreenQuery *sq,
 		}
 		if (victim < 0 && b2 != b1)
 		{
-			for (int w = 0; w < HNSW_SCREEN_WAYS; w++)
+			for (int w = 0; w < HNSW_DIST_FILTER_WAYS; w++)
 			{
-				HnswScreenSlot *cand = &hnsw_screen_slots[(b2 << 3) | (uint32) w];
+				HnswDistFilterSlot *cand = &hnsw_dist_filter_slots[(b2 << 3) | (uint32) w];
 
 				if (cand->dbOid == sq->dbOid && cand->relNode == sq->relNode &&
 					cand->blkno == blkno && cand->offno == offno)
@@ -618,7 +618,7 @@ HnswScreenInsertAvx2(const HnswScreenQuery *sq,
 		norm2 += v * v;
 	}
 	if (unlikely(!calico_optimistic_validate(entry_ptr, opt_ver) ||
-				 HnswScreenReadBlkGen(sq->rel_hash, blkno) != cur_gen))
+				 HnswDistFilterReadBlkGen(sq->rel_hash, blkno) != cur_gen))
 		return;
 	if (unlikely(norm2 <= 1e-20f))
 		return;
@@ -626,7 +626,7 @@ HnswScreenInsertAvx2(const HnswScreenQuery *sq,
 	nchunks = (int) sq->nchunks;
 	nchunks1 = (int) sq->nchunks1;
 	padded = nchunks << 7;
-	HnswScreenRotateVecAvx2(dim, x_copy, x_rot, nchunks);
+	HnswDistFilterRotateVecAvx2(dim, x_copy, x_rot, nchunks);
 
 	sigma = sqrtf(norm2 / (float) padded);
 	inv_delta = 1.0f / (sigma * 0.3352f);
@@ -644,10 +644,10 @@ HnswScreenInsertAvx2(const HnswScreenQuery *sq,
 		for (g = 0; g < nchunks; g += 2)
 		{
 			const float *p = x_rot + (g << 7);
-			__m256i		u0 = HnswScreenQuant32Avx2(p + 0, vinvd, &vip, &vn2, &vip_hi, &vn2_hi, &vip_b3);
-			__m256i		u1 = HnswScreenQuant32Avx2(p + 32, vinvd, &vip, &vn2, &vip_hi, &vn2_hi, &vip_b3);
-			__m256i		u2 = HnswScreenQuant32Avx2(p + 64, vinvd, &vip, &vn2, &vip_hi, &vn2_hi, &vip_b3);
-			__m256i		u3 = HnswScreenQuant32Avx2(p + 96, vinvd, &vip, &vn2, &vip_hi, &vn2_hi, &vip_b3);
+			__m256i		u0 = HnswDistFilterQuant32Avx2(p + 0, vinvd, &vip, &vn2, &vip_hi, &vn2_hi, &vip_b3);
+			__m256i		u1 = HnswDistFilterQuant32Avx2(p + 32, vinvd, &vip, &vn2, &vip_hi, &vn2_hi, &vip_b3);
+			__m256i		u2 = HnswDistFilterQuant32Avx2(p + 64, vinvd, &vip, &vn2, &vip_hi, &vn2_hi, &vip_b3);
+			__m256i		u3 = HnswDistFilterQuant32Avx2(p + 96, vinvd, &vip, &vn2, &vip_hi, &vn2_hi, &vip_b3);
 			__m256i		lp0 = _mm256_or_si256(
 				_mm256_or_si256(_mm256_and_si256(u0, mask_03),
 								_mm256_slli_epi16(_mm256_and_si256(u1, mask_03), 2)),
@@ -666,10 +666,10 @@ HnswScreenInsertAvx2(const HnswScreenQuery *sq,
 				const float *p_hi = p + 128;
 				__m256i		lp1;
 
-				u4 = HnswScreenQuant32Avx2(p_hi + 0, vinvd, &vip, &vn2, &vip_hi, &vn2_hi, &vip_b3);
-				u5 = HnswScreenQuant32Avx2(p_hi + 32, vinvd, &vip, &vn2, &vip_hi, &vn2_hi, &vip_b3);
-				u6 = HnswScreenQuant32Avx2(p_hi + 64, vinvd, &vip, &vn2, &vip_hi, &vn2_hi, &vip_b3);
-				u7 = HnswScreenQuant32Avx2(p_hi + 96, vinvd, &vip, &vn2, &vip_hi, &vn2_hi, &vip_b3);
+				u4 = HnswDistFilterQuant32Avx2(p_hi + 0, vinvd, &vip, &vn2, &vip_hi, &vn2_hi, &vip_b3);
+				u5 = HnswDistFilterQuant32Avx2(p_hi + 32, vinvd, &vip, &vn2, &vip_hi, &vn2_hi, &vip_b3);
+				u6 = HnswDistFilterQuant32Avx2(p_hi + 64, vinvd, &vip, &vn2, &vip_hi, &vn2_hi, &vip_b3);
+				u7 = HnswDistFilterQuant32Avx2(p_hi + 96, vinvd, &vip, &vn2, &vip_hi, &vn2_hi, &vip_b3);
 				lp1 = _mm256_or_si256(
 					_mm256_or_si256(_mm256_and_si256(u4, mask_03),
 									_mm256_slli_epi16(_mm256_and_si256(u5, mask_03), 2)),
@@ -727,7 +727,7 @@ HnswScreenInsertAvx2(const HnswScreenQuery *sq,
 				 c_b3 <= 1e-6f || c_b3 >= 0.999999f))
 		return;
 
-	slot = &hnsw_screen_slots[(target_b << 3) | (uint32) victim];
+	slot = &hnsw_dist_filter_slots[(target_b << 3) | (uint32) victim];
 	seq = pg_atomic_read_u64(&slot->seq);
 	if ((seq & 1ULL) != 0)
 		return;
@@ -753,21 +753,21 @@ HnswScreenInsertAvx2(const HnswScreenQuery *sq,
 	memcpy(slot->lo2, lo_local, (Size) nchunks * 32);
 
 	pg_write_barrier();
-	__atomic_store_n(&hnsw_screen_tags[target_b].fp[victim], tag, __ATOMIC_RELEASE);
+	__atomic_store_n(&hnsw_dist_filter_tags[target_b].fp[victim], tag, __ATOMIC_RELEASE);
 	pg_write_barrier();
 	pg_atomic_write_u64(&slot->seq, seq + 2ULL);
 }
 #endif
 
 void
-HnswScreenPrepareQuery(HnswScreenQuery *sq,
+HnswDistFilterPrepareQuery(HnswDistFilterQuery *sq,
 					   Oid dbOid, RelFileNumber relNode,
 					   bool is_l2, const Vector *queryVec)
 {
-#ifdef HNSW_SCREEN_CAN_AVX2
-	if (likely(hnsw_screen_cpu_ok))
+#ifdef HNSW_DIST_FILTER_CAN_AVX2
+	if (likely(hnsw_dist_filter_cpu_ok))
 	{
-		HnswScreenPrepareQueryAvx2(sq, dbOid, relNode, is_l2, queryVec);
+		HnswDistFilterPrepareQueryAvx2(sq, dbOid, relNode, is_l2, queryVec);
 		return;
 	}
 #endif
@@ -775,15 +775,15 @@ HnswScreenPrepareQuery(HnswScreenQuery *sq,
 }
 
 void
-HnswScreenInsert(const HnswScreenQuery *sq,
+HnswDistFilterInsert(const HnswDistFilterQuery *sq,
 				 BlockNumber blkno, OffsetNumber offno,
 				 void *entry_ptr, uint64 opt_ver,
 				 const float *x_vec)
 {
-#ifdef HNSW_SCREEN_CAN_AVX2
-	if (likely(hnsw_screen_cpu_ok))
+#ifdef HNSW_DIST_FILTER_CAN_AVX2
+	if (likely(hnsw_dist_filter_cpu_ok))
 	{
-		HnswScreenInsertAvx2(sq, blkno, offno, entry_ptr, opt_ver, x_vec);
+		HnswDistFilterInsertAvx2(sq, blkno, offno, entry_ptr, opt_ver, x_vec);
 		return;
 	}
 #endif

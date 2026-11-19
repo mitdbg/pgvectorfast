@@ -32,7 +32,7 @@
  */
 #include "postgres.h"
 #include "calico_internal.h"
-#include "hnswscreen.h"
+#include "hnswdistfilter.h"
 #include "common/hashfn.h"
 #include "miscadmin.h"
 #include "storage/ipc.h"
@@ -809,7 +809,7 @@ calico_writer_begin(BufferDesc *buf)
             Assert(old & CALICO_VALID);
             Assert(!(old & CALICO_LOCKED));
             if (buf->tag.forkNum == MAIN_FORKNUM)
-                HnswScreenBlkGenBegin(buf->tag.dbOid, buf->tag.relNumber, buf->tag.blockNum);
+                HnswDistFilterBlkGenBegin(buf->tag.dbOid, buf->tag.relNumber, buf->tag.blockNum);
             calico_store_entry(entry, next_word(old, buf->buf_id,
                                                 CALICO_VALID | CALICO_LOCKED |
                                                 (old & CALICO_UNREADY)));
@@ -836,7 +836,7 @@ calico_writer_end(BufferDesc *buf)
             pg_write_barrier();
             calico_store_entry(entry, next_word(old, buf->buf_id, flags));
             if (buf->tag.forkNum == MAIN_FORKNUM)
-                HnswScreenBlkGenEnd(buf->tag.dbOid, buf->tag.relNumber, buf->tag.blockNum);
+                HnswDistFilterBlkGenEnd(buf->tag.dbOid, buf->tag.relNumber, buf->tag.blockNum);
         }
     }
 }

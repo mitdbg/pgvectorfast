@@ -1,6 +1,6 @@
-/* Lockless blk_gen + Calico-validated 3-stage [b3 | b2 | lo2] 4-bit RaBitQ screening cache. */
-#ifndef HNSWSCREEN_H
-#define HNSWSCREEN_H
+/* Lockless blk_gen + Calico-validated 3-stage [b3 | b2 | lo2] 4-bit RaBitQ distance filter cache. */
+#ifndef HNSWDISTFILTER_H
+#define HNSWDISTFILTER_H
 
 #include "postgres.h"
 #include <math.h>
@@ -12,31 +12,31 @@
 
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
 #include <immintrin.h>
-#define HNSW_SCREEN_CAN_AVX2 1
-#define HNSW_SCREEN_TARGET_AVX2 __attribute__((target("avx2,fma")))
-#define HNSW_SCREEN_TARGET_VNNI __attribute__((target("avx2,fma,avxvnni")))
+#define HNSW_DIST_FILTER_CAN_AVX2 1
+#define HNSW_DIST_FILTER_TARGET_AVX2 __attribute__((target("avx2,fma")))
+#define HNSW_DIST_FILTER_TARGET_VNNI __attribute__((target("avx2,fma,avxvnni")))
 #else
-#define HNSW_SCREEN_TARGET_AVX2
-#define HNSW_SCREEN_TARGET_VNNI
+#define HNSW_DIST_FILTER_TARGET_AVX2
+#define HNSW_DIST_FILTER_TARGET_VNNI
 #endif
 
-#define HNSW_SCREEN_MIN_DIM		513
-#define HNSW_SCREEN_MAX_CHUNKS	12
-#define HNSW_SCREEN_MAX_CHUNKS1	((HNSW_SCREEN_MAX_CHUNKS + 1) >> 1)	/* 6 */
-#define HNSW_SCREEN_MAX_DIM		(HNSW_SCREEN_MAX_CHUNKS * 128)	/* 1536 */
-#define HNSW_SCREEN_BIT_BYTES	(HNSW_SCREEN_MAX_DIM / 8)		/* 192 */
-#define HNSW_SCREEN_STAGE_BYTES	(HNSW_SCREEN_MAX_DIM / 4)		/* 384 */
-#define HNSW_SCREEN_WAYS		8
-#define HNSW_SCREEN_SIGMA_K		2.0f
-#define HNSW_SCREEN_BLKGEN_BUCKETS	4096U
-#define HNSW_SCREEN_BLKGEN_MASK		(HNSW_SCREEN_BLKGEN_BUCKETS - 1U)
+#define HNSW_DIST_FILTER_MIN_DIM		513
+#define HNSW_DIST_FILTER_MAX_CHUNKS	12
+#define HNSW_DIST_FILTER_MAX_CHUNKS1	((HNSW_DIST_FILTER_MAX_CHUNKS + 1) >> 1)	/* 6 */
+#define HNSW_DIST_FILTER_MAX_DIM		(HNSW_DIST_FILTER_MAX_CHUNKS * 128)	/* 1536 */
+#define HNSW_DIST_FILTER_BIT_BYTES	(HNSW_DIST_FILTER_MAX_DIM / 8)		/* 192 */
+#define HNSW_DIST_FILTER_STAGE_BYTES	(HNSW_DIST_FILTER_MAX_DIM / 4)		/* 384 */
+#define HNSW_DIST_FILTER_WAYS		8
+#define HNSW_DIST_FILTER_SIGMA_K		2.0f
+#define HNSW_DIST_FILTER_BLKGEN_BUCKETS	4096U
+#define HNSW_DIST_FILTER_BLKGEN_MASK		(HNSW_DIST_FILTER_BLKGEN_BUCKETS - 1U)
 
-typedef struct HnswScreenBucketTags
+typedef struct HnswDistFilterBucketTags
 {
-	uint64		fp[HNSW_SCREEN_WAYS];
-}			HnswScreenBucketTags;
+	uint64		fp[HNSW_DIST_FILTER_WAYS];
+}			HnswDistFilterBucketTags;
 
-typedef struct HnswScreenSlot
+typedef struct HnswDistFilterSlot
 {
 	pg_atomic_uint64 seq;		/* even = valid, odd = update in progress (8B) */
 	Oid			dbOid;			/* 4B */
@@ -53,12 +53,12 @@ typedef struct HnswScreenSlot
 	float		err_coef_hi;	/* 4B */
 	float		scale_b3;		/* 4B */
 	float		err_coef_b3;	/* 4B -> total header = 64B (line 0) */
-	uint8		b3[HNSW_SCREEN_BIT_BYTES];		/* 192B (lines 1..3) */
-	uint8		b2[HNSW_SCREEN_BIT_BYTES];		/* 192B (lines 4..6) */
-	uint8		lo2[HNSW_SCREEN_STAGE_BYTES];	/* 384B (lines 7..12) -> total 832B */
-}			HnswScreenSlot;
+	uint8		b3[HNSW_DIST_FILTER_BIT_BYTES];		/* 192B (lines 1..3) */
+	uint8		b2[HNSW_DIST_FILTER_BIT_BYTES];		/* 192B (lines 4..6) */
+	uint8		lo2[HNSW_DIST_FILTER_STAGE_BYTES];	/* 384B (lines 7..12) -> total 832B */
+}			HnswDistFilterSlot;
 
-typedef struct HnswScreenQuery
+typedef struct HnswDistFilterQuery
 {
 	bool		active;
 	bool		is_l2;
@@ -76,33 +76,33 @@ typedef struct HnswScreenQuery
 	float		ks;
 	float		ks2;
 	float		ks2_norm2_q;
-	int8		q_i8[HNSW_SCREEN_MAX_DIM];
-}			HnswScreenQuery;
+	int8		q_i8[HNSW_DIST_FILTER_MAX_DIM];
+}			HnswDistFilterQuery;
 
-extern PGDLLIMPORT bool hnsw_enable_screening;
-extern PGDLLIMPORT int hnsw_screen_cache_mb;
-extern PGDLLIMPORT bool hnsw_screen_cpu_ok;
-extern PGDLLIMPORT bool hnsw_screen_cpu_vnni;
-extern PGDLLIMPORT HnswScreenBucketTags *hnsw_screen_tags;
-extern PGDLLIMPORT HnswScreenSlot *hnsw_screen_slots;
-extern PGDLLIMPORT pg_atomic_uint64 *hnsw_screen_blk_gen;
-extern PGDLLIMPORT uint32 hnsw_screen_bucket_mask;
+extern PGDLLIMPORT bool hnsw_enable_dist_filter;
+extern PGDLLIMPORT int hnsw_dist_filter_cache_mb;
+extern PGDLLIMPORT bool hnsw_dist_filter_cpu_ok;
+extern PGDLLIMPORT bool hnsw_dist_filter_cpu_vnni;
+extern PGDLLIMPORT HnswDistFilterBucketTags *hnsw_dist_filter_tags;
+extern PGDLLIMPORT HnswDistFilterSlot *hnsw_dist_filter_slots;
+extern PGDLLIMPORT pg_atomic_uint64 *hnsw_dist_filter_blk_gen;
+extern PGDLLIMPORT uint32 hnsw_dist_filter_bucket_mask;
 
-extern Size HnswScreenShmemSize(void);
-extern void HnswScreenShmemRequest(void);
-extern void HnswScreenShmemStartup(void);
+extern Size HnswDistFilterShmemSize(void);
+extern void HnswDistFilterShmemRequest(void);
+extern void HnswDistFilterShmemStartup(void);
 
-extern void HnswScreenPrepareQuery(HnswScreenQuery *sq,
+extern void HnswDistFilterPrepareQuery(HnswDistFilterQuery *sq,
 								   Oid dbOid, RelFileNumber relNode,
 								   bool is_l2, const Vector *queryVec);
 
-extern void HnswScreenInsert(const HnswScreenQuery *sq,
+extern void HnswDistFilterInsert(const HnswDistFilterQuery *sq,
 							 BlockNumber blkno, OffsetNumber offno,
 							 void *entry_ptr, uint64 opt_ver,
 							 const float *x_vec);
 
 static inline uint64
-hnsw_screen_mix64(uint64 x)
+hnsw_dist_filter_mix64(uint64 x)
 {
 	x ^= x >> 30;
 	x *= UINT64CONST(0xbf58476d1ce4e5b9);
@@ -113,82 +113,82 @@ hnsw_screen_mix64(uint64 x)
 }
 
 static inline uint64
-HnswScreenRelHash(Oid dbOid, RelFileNumber relNode)
+HnswDistFilterRelHash(Oid dbOid, RelFileNumber relNode)
 {
-	return hnsw_screen_mix64(((uint64) dbOid << 32) | (uint64) relNode);
+	return hnsw_dist_filter_mix64(((uint64) dbOid << 32) | (uint64) relNode);
 }
 
 static inline uint64
-HnswScreenKeyHashFromTid48(uint64 rel_hash, uint64 tid48)
+HnswDistFilterKeyHashFromTid48(uint64 rel_hash, uint64 tid48)
 {
-	return hnsw_screen_mix64(tid48 ^ rel_hash);
+	return hnsw_dist_filter_mix64(tid48 ^ rel_hash);
 }
 
 static inline uint64
-HnswScreenKeyHash(Oid dbOid, RelFileNumber relNode,
+HnswDistFilterKeyHash(Oid dbOid, RelFileNumber relNode,
 				  BlockNumber blkno, OffsetNumber offno)
 {
 	uint64		tid48 = ((uint64) blkno << 16) | (uint64) offno;
 
-	return HnswScreenKeyHashFromTid48(HnswScreenRelHash(dbOid, relNode), tid48);
+	return HnswDistFilterKeyHashFromTid48(HnswDistFilterRelHash(dbOid, relNode), tid48);
 }
 
 static inline uint64
-HnswScreenTag64FromHash(uint64 h, uint64 blk_gen)
+HnswDistFilterTag64FromHash(uint64 h, uint64 blk_gen)
 {
 	if (likely(blk_gen == 0))
 		return h | 1ULL;
-	return hnsw_screen_mix64(h ^ (blk_gen * UINT64CONST(0x517cc1b727220a95))) | 1ULL;
+	return hnsw_dist_filter_mix64(h ^ (blk_gen * UINT64CONST(0x517cc1b727220a95))) | 1ULL;
 }
 
 static inline uint32
-HnswScreenBlkGenIdx(uint64 rel_hash, BlockNumber blkno)
+HnswDistFilterBlkGenIdx(uint64 rel_hash, BlockNumber blkno)
 {
-	return (uint32) hnsw_screen_mix64(rel_hash ^ (uint64) blkno) & HNSW_SCREEN_BLKGEN_MASK;
+	return (uint32) hnsw_dist_filter_mix64(rel_hash ^ (uint64) blkno) & HNSW_DIST_FILTER_BLKGEN_MASK;
 }
 
 static inline uint64
-HnswScreenReadBlkGen(uint64 rel_hash, BlockNumber blkno)
+HnswDistFilterReadBlkGen(uint64 rel_hash, BlockNumber blkno)
 {
-	return pg_atomic_read_u64(&hnsw_screen_blk_gen[HnswScreenBlkGenIdx(rel_hash, blkno)]);
+	return pg_atomic_read_u64(&hnsw_dist_filter_blk_gen[HnswDistFilterBlkGenIdx(rel_hash, blkno)]);
 }
 
 static inline void
-HnswScreenBlkGenBegin(Oid dbOid, RelFileNumber relNode, BlockNumber blkno)
+HnswDistFilterBlkGenBegin(Oid dbOid, RelFileNumber relNode, BlockNumber blkno)
 {
-	if (unlikely(hnsw_screen_blk_gen != NULL))
+	if (unlikely(hnsw_dist_filter_blk_gen != NULL))
 	{
-		uint32		idx = HnswScreenBlkGenIdx(HnswScreenRelHash(dbOid, relNode), blkno);
+		uint32		idx = HnswDistFilterBlkGenIdx(HnswDistFilterRelHash(dbOid, relNode), blkno);
 
-		(void) pg_atomic_fetch_add_u64(&hnsw_screen_blk_gen[idx], UINT64CONST(0x10001));
+		(void) pg_atomic_fetch_add_u64(&hnsw_dist_filter_blk_gen[idx], UINT64CONST(0x10001));
 	}
 }
 
 static inline void
-HnswScreenBlkGenEnd(Oid dbOid, RelFileNumber relNode, BlockNumber blkno)
+HnswDistFilterBlkGenEnd(Oid dbOid, RelFileNumber relNode, BlockNumber blkno)
 {
-	if (unlikely(hnsw_screen_blk_gen != NULL))
+	if (unlikely(hnsw_dist_filter_blk_gen != NULL))
 	{
-		uint32		idx = HnswScreenBlkGenIdx(HnswScreenRelHash(dbOid, relNode), blkno);
+		uint32		idx = HnswDistFilterBlkGenIdx(HnswDistFilterRelHash(dbOid, relNode), blkno);
 
-		(void) pg_atomic_fetch_add_u64(&hnsw_screen_blk_gen[idx], UINT64CONST(0x0FFFF));
+		(void) pg_atomic_fetch_add_u64(&hnsw_dist_filter_blk_gen[idx], UINT64CONST(0x0FFFF));
 	}
 }
 
 static inline void
-HnswScreenPrefetchTagsFromHash(uint64 h)
+HnswDistFilterPrefetchTagsFromHash(uint64 h)
 {
-	__builtin_prefetch(&hnsw_screen_tags[(uint32) h & hnsw_screen_bucket_mask], 0, 2);
-	__builtin_prefetch(&hnsw_screen_tags[(uint32) (h >> 32) & hnsw_screen_bucket_mask], 0, 2);
+	__builtin_prefetch(&hnsw_dist_filter_tags[(uint32) h & hnsw_dist_filter_bucket_mask], 0, 2);
+	__builtin_prefetch(&hnsw_dist_filter_tags[(uint32) (h >> 32) & hnsw_dist_filter_bucket_mask], 0, 2);
 }
 
-#ifdef HNSW_SCREEN_CAN_AVX2
-HNSW_SCREEN_TARGET_AVX2
+#ifdef HNSW_DIST_FILTER_CAN_AVX2
+HNSW_DIST_FILTER_TARGET_AVX2
 static inline int32
-HnswScreenLookupFromHashAvx2(uint64 h, uint64 tag)
+HnswDistFilterLookupFromHashAvx2(uint64 h, uint64 tag)
 {
-	uint32		b1 = (uint32) h & hnsw_screen_bucket_mask;
-	const uint64 *fp1 = hnsw_screen_tags[b1].fp;
+	uint32		b1 = (uint32) h & hnsw_dist_filter_bucket_mask;
+	const uint64 *fp1 = hnsw_dist_filter_tags[b1].fp;
 	__m256i		vt = _mm256_set1_epi64x((long long) tag);
 	__m256i		lo = _mm256_loadu_si256((const __m256i *) fp1);
 	__m256i		hi = _mm256_loadu_si256((const __m256i *) (fp1 + 4));
@@ -201,10 +201,10 @@ HnswScreenLookupFromHashAvx2(uint64 h, uint64 tag)
 	if (m != 0)
 		return (int32) ((b1 << 3) | (uint32) __builtin_ctz(m));
 
-	b2 = (uint32) (h >> 32) & hnsw_screen_bucket_mask;
+	b2 = (uint32) (h >> 32) & hnsw_dist_filter_bucket_mask;
 	if (b2 == b1)
 		return -1;
-	fp2 = hnsw_screen_tags[b2].fp;
+	fp2 = hnsw_dist_filter_tags[b2].fp;
 	lo = _mm256_loadu_si256((const __m256i *) fp2);
 	hi = _mm256_loadu_si256((const __m256i *) (fp2 + 4));
 	m0 = _mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpeq_epi64(lo, vt)));
@@ -217,15 +217,15 @@ HnswScreenLookupFromHashAvx2(uint64 h, uint64 tag)
 #endif
 
 static inline void
-HnswScreenPrefetchSlotHeader(int32 slot_idx)
+HnswDistFilterPrefetchSlotHeader(int32 slot_idx)
 {
-	__builtin_prefetch(&hnsw_screen_slots[slot_idx], 0, 2);
+	__builtin_prefetch(&hnsw_dist_filter_slots[slot_idx], 0, 2);
 }
 
 static inline void
-HnswScreenPrefetchSlotB3(int32 slot_idx)
+HnswDistFilterPrefetchSlotB3(int32 slot_idx)
 {
-	const char *p = (const char *) &hnsw_screen_slots[slot_idx];
+	const char *p = (const char *) &hnsw_dist_filter_slots[slot_idx];
 
 	/* Stage 0 reads 3 cache lines of b3 (bytes 64..255). */
 	__builtin_prefetch(p + 64, 0, 2);
@@ -234,9 +234,9 @@ HnswScreenPrefetchSlotB3(int32 slot_idx)
 }
 
 static inline void
-HnswScreenPrefetchSlotB2(int32 slot_idx)
+HnswDistFilterPrefetchSlotB2(int32 slot_idx)
 {
-	const char *p = (const char *) &hnsw_screen_slots[slot_idx];
+	const char *p = (const char *) &hnsw_dist_filter_slots[slot_idx];
 
 	/* Stage 1 reads 3 cache lines of b2 (bytes 256..447). */
 	__builtin_prefetch(p + 256, 0, 2);
@@ -245,9 +245,9 @@ HnswScreenPrefetchSlotB2(int32 slot_idx)
 }
 
 static inline void
-HnswScreenPrefetchSlotLo2(int32 slot_idx)
+HnswDistFilterPrefetchSlotLo2(int32 slot_idx)
 {
-	const char *p = (const char *) &hnsw_screen_slots[slot_idx];
+	const char *p = (const char *) &hnsw_dist_filter_slots[slot_idx];
 
 	/* Stage 2 reads all 6 cache lines of lo2 (bytes 448..831). */
 	__builtin_prefetch(p + 448, 0, 2);
@@ -258,10 +258,10 @@ HnswScreenPrefetchSlotLo2(int32 slot_idx)
 	__builtin_prefetch(p + 768, 0, 2);
 }
 
-#ifdef HNSW_SCREEN_CAN_AVX2
-HNSW_SCREEN_TARGET_AVX2
+#ifdef HNSW_DIST_FILTER_CAN_AVX2
+HNSW_DIST_FILTER_TARGET_AVX2
 static inline int32
-HnswScreenDot1BitPlaneAvx2(const int8 *q_i8, const uint8 *plane, int nchunks1)
+HnswDistFilterDot1BitPlaneAvx2(const int8 *q_i8, const uint8 *plane, int nchunks1)
 {
 	const __m256i mask_01 = _mm256_set1_epi8(0x01);
 	const __m256i ones = _mm256_set1_epi16(1);
@@ -298,9 +298,9 @@ HnswScreenDot1BitPlaneAvx2(const int8 *q_i8, const uint8 *plane, int nchunks1)
 	return _mm_cvtsi128_si32(s128);
 }
 
-HNSW_SCREEN_TARGET_VNNI
+HNSW_DIST_FILTER_TARGET_VNNI
 static inline int32
-HnswScreenDot1BitPlaneVnni(const int8 *q_i8, const uint8 *plane, int nchunks1)
+HnswDistFilterDot1BitPlaneVnni(const int8 *q_i8, const uint8 *plane, int nchunks1)
 {
 	const __m256i mask_01 = _mm256_set1_epi8(0x01);
 	__m256i		acc0 = _mm256_setzero_si256();
@@ -331,9 +331,9 @@ HnswScreenDot1BitPlaneVnni(const int8 *q_i8, const uint8 *plane, int nchunks1)
 	s128 = _mm_hadd_epi32(s128, s128);
 	return _mm_cvtsi128_si32(s128);
 }
-HNSW_SCREEN_TARGET_AVX2
+HNSW_DIST_FILTER_TARGET_AVX2
 static inline int32
-HnswScreenDot2BitPlaneAvx2(const int8 *q_i8, const uint8 *plane, int nchunks)
+HnswDistFilterDot2BitPlaneAvx2(const int8 *q_i8, const uint8 *plane, int nchunks)
 {
 	const __m256i mask_03 = _mm256_set1_epi8(0x03);
 	const __m256i ones = _mm256_set1_epi16(1);
@@ -368,9 +368,9 @@ HnswScreenDot2BitPlaneAvx2(const int8 *q_i8, const uint8 *plane, int nchunks)
 	return _mm_cvtsi128_si32(s128);
 }
 
-HNSW_SCREEN_TARGET_VNNI
+HNSW_DIST_FILTER_TARGET_VNNI
 static inline int32
-HnswScreenDot2BitPlaneVnni(const int8 *q_i8, const uint8 *plane, int nchunks)
+HnswDistFilterDot2BitPlaneVnni(const int8 *q_i8, const uint8 *plane, int nchunks)
 {
 	const __m256i mask_03 = _mm256_set1_epi8(0x03);
 	__m256i		acc0 = _mm256_setzero_si256();
@@ -403,7 +403,7 @@ HnswScreenDot2BitPlaneVnni(const int8 *q_i8, const uint8 *plane, int nchunks)
 }
 
 static inline bool
-HnswScreenCheckBound(const HnswScreenQuery *sq, float half_norm2_x, float inv_norm2_x,
+HnswDistFilterCheckBound(const HnswDistFilterQuery *sq, float half_norm2_x, float inv_norm2_x,
 					 float err_coef, float dot_est, float half_q_minus_max)
 {
 	float		target_dot = sq->is_l2 ?
@@ -423,7 +423,7 @@ HnswScreenCheckBound(const HnswScreenQuery *sq, float half_norm2_x, float inv_no
 }
 
 /* Stage 0/1 result: 0 = invalid/raced, 1 = prune, 2 = strong accept, 3 = need next stage */
-typedef struct HnswScreenStage1State
+typedef struct HnswDistFilterStage1State
 {
 	uint64		seq;
 	uint64		blk_gen;
@@ -439,10 +439,10 @@ typedef struct HnswScreenStage1State
 	float		err_coef_x;
 	float		scale_hi;
 	float		err_coef_hi;
-}			HnswScreenStage1State;
+}			HnswDistFilterStage1State;
 
 static inline int
-HnswScreenCheckBoundStage(const HnswScreenQuery *sq, float half_norm2_x, float inv_norm2_x,
+HnswDistFilterCheckBoundStage(const HnswDistFilterQuery *sq, float half_norm2_x, float inv_norm2_x,
 						  float err_coef, float dot_est, float half_q_minus_max)
 {
 	float		target_dot = sq->is_l2 ?
@@ -467,14 +467,14 @@ HnswScreenCheckBoundStage(const HnswScreenQuery *sq, float half_norm2_x, float i
 	return (margin * margin < ks2_sigma2) ? 3 : 1;
 }
 
-#define HNSW_SCREEN_DEFINE_TRY_EVAL_B3(FN_NAME, ATTR, DOT1_FN) \
+#define HNSW_DIST_FILTER_DEFINE_TRY_EVAL_B3(FN_NAME, ATTR, DOT1_FN) \
 ATTR \
 static inline int \
-FN_NAME(const HnswScreenQuery *sq, int32 slot_idx, \
+FN_NAME(const HnswDistFilterQuery *sq, int32 slot_idx, \
 		BlockNumber blkno, OffsetNumber offno, \
-		float half_q_minus_max, HnswScreenStage1State *st) \
+		float half_q_minus_max, HnswDistFilterStage1State *st) \
 { \
-	HnswScreenSlot *slot = &hnsw_screen_slots[slot_idx]; \
+	HnswDistFilterSlot *slot = &hnsw_dist_filter_slots[slot_idx]; \
 	uint64		s1; \
 	uint64		s2; \
 	uint64		blk_gen; \
@@ -510,8 +510,8 @@ FN_NAME(const HnswScreenQuery *sq, int32 slot_idx, \
 	err_coef_hi = slot->err_coef_hi; \
 	scale_b3 = slot->scale_b3; \
 	err_coef_b3 = slot->err_coef_b3; \
-	bg_idx = HnswScreenBlkGenIdx(sq->rel_hash, blkno); \
-	bg_ptr = &hnsw_screen_blk_gen[bg_idx]; \
+	bg_idx = HnswDistFilterBlkGenIdx(sq->rel_hash, blkno); \
+	bg_ptr = &hnsw_dist_filter_blk_gen[bg_idx]; \
 	__builtin_prefetch(bg_ptr, 0, 3); \
 	dot_b3 = DOT1_FN(sq->q_i8, slot->b3, (int) sq->nchunks1); \
 	pg_read_barrier(); \
@@ -530,15 +530,15 @@ FN_NAME(const HnswScreenQuery *sq, int32 slot_idx, \
 	st->err_coef_x = err_coef_x; \
 	st->scale_hi = scale_hi; \
 	st->err_coef_hi = err_coef_hi; \
-	return HnswScreenCheckBoundStage(sq, half_norm2_x, inv_norm2_x, err_coef_b3, dot_est_b3, half_q_minus_max); \
+	return HnswDistFilterCheckBoundStage(sq, half_norm2_x, inv_norm2_x, err_coef_b3, dot_est_b3, half_q_minus_max); \
 }
 
-#define HNSW_SCREEN_DEFINE_TRY_EVAL_B2(FN_NAME, ATTR, DOT1_FN) \
+#define HNSW_DIST_FILTER_DEFINE_TRY_EVAL_B2(FN_NAME, ATTR, DOT1_FN) \
 ATTR \
 static inline int \
-FN_NAME(const HnswScreenQuery *sq, HnswScreenStage1State *st, float half_q_minus_max) \
+FN_NAME(const HnswDistFilterQuery *sq, HnswDistFilterStage1State *st, float half_q_minus_max) \
 { \
-	HnswScreenSlot *slot = &hnsw_screen_slots[st->slot_idx]; \
+	HnswDistFilterSlot *slot = &hnsw_dist_filter_slots[st->slot_idx]; \
 	int32		dot_b2; \
 	int32		dot_hi2; \
 	uint64		s2; \
@@ -547,22 +547,22 @@ FN_NAME(const HnswScreenQuery *sq, HnswScreenStage1State *st, float half_q_minus
 	dot_b2 = DOT1_FN(sq->q_i8, slot->b2, (int) sq->nchunks1); \
 	pg_read_barrier(); \
 	s2 = pg_atomic_read_u64(&slot->seq); \
-	cur_gen = pg_atomic_read_u64(&hnsw_screen_blk_gen[st->bg_idx]); \
+	cur_gen = pg_atomic_read_u64(&hnsw_dist_filter_blk_gen[st->bg_idx]); \
 	if (unlikely(st->seq != s2 || (cur_gen & UINT64CONST(0xFFFF)) != 0 || cur_gen != st->blk_gen)) \
 		return 0; \
 	dot_hi2 = (st->dot_b3 << 1) + dot_b2; \
 	st->dot_hi2 = dot_hi2; \
 	dot_est_hi = sq->q_scale * (float) ((dot_hi2 << 2) - sq->six_C_q) * st->scale_hi; \
-	return HnswScreenCheckBoundStage(sq, st->half_norm2_x, st->inv_norm2_x, st->err_coef_hi, dot_est_hi, half_q_minus_max); \
+	return HnswDistFilterCheckBoundStage(sq, st->half_norm2_x, st->inv_norm2_x, st->err_coef_hi, dot_est_hi, half_q_minus_max); \
 }
 
-#define HNSW_SCREEN_DEFINE_TRY_EVAL_LO(FN_NAME, ATTR, DOT2_FN) \
+#define HNSW_DIST_FILTER_DEFINE_TRY_EVAL_LO(FN_NAME, ATTR, DOT2_FN) \
 ATTR \
 static inline bool \
-FN_NAME(const HnswScreenQuery *sq, const HnswScreenStage1State *st, \
+FN_NAME(const HnswDistFilterQuery *sq, const HnswDistFilterStage1State *st, \
 		float half_q_minus_max, bool *keep_out) \
 { \
-	HnswScreenSlot *slot = &hnsw_screen_slots[st->slot_idx]; \
+	HnswDistFilterSlot *slot = &hnsw_dist_filter_slots[st->slot_idx]; \
 	int32		dot_lo2; \
 	uint64		s3; \
 	uint64		cur_gen; \
@@ -570,21 +570,21 @@ FN_NAME(const HnswScreenQuery *sq, const HnswScreenStage1State *st, \
 	dot_lo2 = DOT2_FN(sq->q_i8, slot->lo2, (int) sq->nchunks); \
 	pg_read_barrier(); \
 	s3 = pg_atomic_read_u64(&slot->seq); \
-	cur_gen = pg_atomic_read_u64(&hnsw_screen_blk_gen[st->bg_idx]); \
+	cur_gen = pg_atomic_read_u64(&hnsw_dist_filter_blk_gen[st->bg_idx]); \
 	if (unlikely(st->seq != s3 || (cur_gen & UINT64CONST(0xFFFF)) != 0 || cur_gen != st->blk_gen)) \
 		return false; \
 	dot_est_full = sq->q_scale * ((float) ((st->dot_hi2 << 2) + dot_lo2) - 7.5f * (float) sq->C_q) * st->scale_x; \
-	*keep_out = HnswScreenCheckBound(sq, st->half_norm2_x, st->inv_norm2_x, \
+	*keep_out = HnswDistFilterCheckBound(sq, st->half_norm2_x, st->inv_norm2_x, \
 									 st->err_coef_x, dot_est_full, half_q_minus_max); \
 	return true; \
 }
 
-HNSW_SCREEN_DEFINE_TRY_EVAL_B3(HnswScreenTryEvalB3Avx2, HNSW_SCREEN_TARGET_AVX2, HnswScreenDot1BitPlaneAvx2)
-HNSW_SCREEN_DEFINE_TRY_EVAL_B3(HnswScreenTryEvalB3Vnni, HNSW_SCREEN_TARGET_VNNI, HnswScreenDot1BitPlaneVnni)
-HNSW_SCREEN_DEFINE_TRY_EVAL_B2(HnswScreenTryEvalB2Avx2, HNSW_SCREEN_TARGET_AVX2, HnswScreenDot1BitPlaneAvx2)
-HNSW_SCREEN_DEFINE_TRY_EVAL_B2(HnswScreenTryEvalB2Vnni, HNSW_SCREEN_TARGET_VNNI, HnswScreenDot1BitPlaneVnni)
-HNSW_SCREEN_DEFINE_TRY_EVAL_LO(HnswScreenTryEvalLoAvx2, HNSW_SCREEN_TARGET_AVX2, HnswScreenDot2BitPlaneAvx2)
-HNSW_SCREEN_DEFINE_TRY_EVAL_LO(HnswScreenTryEvalLoVnni, HNSW_SCREEN_TARGET_VNNI, HnswScreenDot2BitPlaneVnni)
+HNSW_DIST_FILTER_DEFINE_TRY_EVAL_B3(HnswDistFilterTryEvalB3Avx2, HNSW_DIST_FILTER_TARGET_AVX2, HnswDistFilterDot1BitPlaneAvx2)
+HNSW_DIST_FILTER_DEFINE_TRY_EVAL_B3(HnswDistFilterTryEvalB3Vnni, HNSW_DIST_FILTER_TARGET_VNNI, HnswDistFilterDot1BitPlaneVnni)
+HNSW_DIST_FILTER_DEFINE_TRY_EVAL_B2(HnswDistFilterTryEvalB2Avx2, HNSW_DIST_FILTER_TARGET_AVX2, HnswDistFilterDot1BitPlaneAvx2)
+HNSW_DIST_FILTER_DEFINE_TRY_EVAL_B2(HnswDistFilterTryEvalB2Vnni, HNSW_DIST_FILTER_TARGET_VNNI, HnswDistFilterDot1BitPlaneVnni)
+HNSW_DIST_FILTER_DEFINE_TRY_EVAL_LO(HnswDistFilterTryEvalLoAvx2, HNSW_DIST_FILTER_TARGET_AVX2, HnswDistFilterDot2BitPlaneAvx2)
+HNSW_DIST_FILTER_DEFINE_TRY_EVAL_LO(HnswDistFilterTryEvalLoVnni, HNSW_DIST_FILTER_TARGET_VNNI, HnswDistFilterDot2BitPlaneVnni)
 #endif
 
-#endif							/* HNSWSCREEN_H */
+#endif							/* HNSWDISTFILTER_H */

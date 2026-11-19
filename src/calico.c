@@ -1,7 +1,7 @@
 /* Calico lifecycle. The SQL package and preload preparation are independent. */
 #include "postgres.h"
 #include "calico_internal.h"
-#include "hnswscreen.h"
+#include "hnswdistfilter.h"
 #include "fmgr.h"
 #include "miscadmin.h"
 #include "storage/ipc.h"
@@ -128,7 +128,7 @@ calico_startup(void)
         previous_startup();
     calico_pool_startup();
     calico_lifecycle_startup();
-    HnswScreenShmemStartup();
+    HnswDistFilterShmemStartup();
     if (!prepared)
     {
         size_t nconfig;
@@ -151,7 +151,7 @@ calico_request(void)
     if (previous_request) previous_request();
     calico_pool_request();
     calico_lifecycle_request();
-    HnswScreenShmemRequest();
+    HnswDistFilterShmemRequest();
 }
 
 void
