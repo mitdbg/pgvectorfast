@@ -3,6 +3,7 @@
 #define HNSWIO_H
 
 #include "hnswprefetch.h"
+#include "hnswscreen.h"
 #include "hnswvisited.h"
 #include "utils/rel.h"
 #include "vector_simd.h"
@@ -37,6 +38,18 @@ HnswLoadUnvisitedRaw(BlockNumber neighborPage, OffsetNumber neighborOffno,
 					 CalicoOptimisticSlot *slots_out, Size tuple_prefetch_bytes,
 					 Size min_valid_bytes, HnswElementTuple *etups_out,
 					 uint16 *etup_limits_out, CalicoAsyncBatch **batch_out_ptr);
+
+extern __attribute__((visibility("hidden"))) pg_noinline void
+HnswLoadUnvisitedScreened(BlockNumber neighborPage, OffsetNumber neighborOffno,
+						  uint8 level, uint8 version,
+						  HnswUnvisited * unvisited, int *unvisitedLength,
+						  visited_hash * v, Relation index, HnswSupport * support,
+						  int m, int lm, int lc,
+						  CalicoOptimisticSlot *slots_out, Size tuple_prefetch_bytes,
+						  Size min_valid_bytes, HnswElementTuple *etups_out,
+						  uint16 *etup_limits_out, CalicoAsyncBatch **batch_out_ptr,
+						  uint64 screen_rel_hash, bool screen_active,
+						  uint64 *key_hashes_out);
 
 /* Read a line pointer once and bound every speculative tuple access to this
  * frame. Validation can reject raced data; it cannot undo an invalid pointer
@@ -124,15 +137,19 @@ HnswGetDistanceOptimisticImpl(HnswSupport *support, const Vector *a_vec, const V
 }
 
 static pg_attribute_always_inline bool
-HnswCollectUnvisitedFromNeighbor(BlockNumber neighborPage, OffsetNumber neighborOffno,
-								 uint8 level, uint8 version,
-								 const CalicoOptimisticSlot *pre_slot,
-								 HnswUnvisited *unvisited_out, int *unvisited_cnt_out,
-								 visited_hash *v, Relation index, HnswSupport *support,
-								 int m, int lm, int lc,
-								 bool collect_batch_meta,
-								 BlockNumber *batch_blocknums,
-								 uint16 *linp_offs)
+HnswCollectUnvisitedFromNeighborImpl(BlockNumber neighborPage, OffsetNumber neighborOffno,
+									 uint8 level, uint8 version,
+									 const CalicoOptimisticSlot *pre_slot,
+									 HnswUnvisited *unvisited_out, int *unvisited_cnt_out,
+									 visited_hash *v, Relation index, HnswSupport *support,
+									 int m, int lm, int lc,
+									 bool collect_batch_meta,
+									 BlockNumber *batch_blocknums,
+									 uint16 *linp_offs,
+									 bool collect_calico_prefetch,
+									 uint64 screen_rel_hash,
+									 bool screen_active,
+									 uint64 *key_hashes_out)
 {
 	uint64		tids48[HNSW_MAX_M * 2];
 	uint32		buckets[HNSW_MAX_M * 2];
@@ -275,14 +292,21 @@ have_tids:
 						   blkno,
 						   offno);
 
-			if (collect_batch_meta)
+			if (screen_active)
+			{
+				uint64		kh = HnswScreenKeyHashFromTid48(screen_rel_hash, tid48);
+
+				key_hashes_out[ulen] = kh;
+				HnswScreenPrefetchTagsFromHash(kh);
+			}
+			else if (collect_batch_meta)
 			{
 				batch_blocknums[ulen] = blkno;
 				linp_offs[ulen] = likely(offno >= FirstOffsetNumber &&
 										 offno <= (BLCKSZ - SizeOfPageHeaderData) / sizeof(ItemIdData))
 					? (uint16) (offsetof(PageHeaderData, pd_linp) + (offno - 1) * sizeof(ItemIdData))
 					: 0;
-				if (likely(support != NULL) && blkno != prev_pref_blk)
+				if (likely(collect_calico_prefetch && support != NULL) && blkno != prev_pref_blk)
 				{
 					calico_optimistic_prefetch_block(&support->read_handle, blkno);
 					prev_pref_blk = blkno;
@@ -295,6 +319,25 @@ have_tids:
 
 	*unvisited_cnt_out = ulen;
 	return true;
+}
+
+static pg_attribute_always_inline bool
+HnswCollectUnvisitedFromNeighbor(BlockNumber neighborPage, OffsetNumber neighborOffno,
+								 uint8 level, uint8 version,
+								 const CalicoOptimisticSlot *pre_slot,
+								 HnswUnvisited *unvisited_out, int *unvisited_cnt_out,
+								 visited_hash *v, Relation index, HnswSupport *support,
+								 int m, int lm, int lc,
+								 bool collect_batch_meta,
+								 BlockNumber *batch_blocknums,
+								 uint16 *linp_offs)
+{
+	return HnswCollectUnvisitedFromNeighborImpl(neighborPage, neighborOffno,
+												level, version, pre_slot,
+												unvisited_out, unvisited_cnt_out,
+												v, index, support, m, lm, lc,
+												collect_batch_meta, batch_blocknums, linp_offs,
+												true, 0, false, NULL);
 }
 
 static pg_attribute_always_inline void
@@ -460,6 +503,31 @@ HnswComputeX4DistancesAvxFma(HnswSupport *support, int dim, const float *ax,
 		dists_out[1] = -d1;
 		dists_out[2] = -d2;
 		dists_out[3] = -d3;
+	}
+}
+
+#if !defined(VECTOR_NATIVE_AVX_FMA)
+VECTOR_TARGET_AVX_FMA
+#endif
+static inline void
+HnswComputeX2DistancesAvxFma(HnswSupport *support, int dim, const float *ax,
+							 const Vector *cur_vecs[4],
+							 float dists_out[4])
+{
+	float		d0, d1;
+	const bool	is_l2 = (support->vectorDistance == HNSW_VECTOR_DISTANCE_L2);
+
+	if (is_l2)
+	{
+		VectorL2SquaredX2AvxFmaInline(dim, ax, cur_vecs[0]->x, cur_vecs[1]->x, &d0, &d1);
+		dists_out[0] = d0;
+		dists_out[1] = d1;
+	}
+	else
+	{
+		VectorInnerProductX2AvxFmaInline(dim, ax, cur_vecs[0]->x, cur_vecs[1]->x, &d0, &d1);
+		dists_out[0] = -d0;
+		dists_out[1] = -d1;
 	}
 }
 #endif

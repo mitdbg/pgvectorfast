@@ -6,6 +6,7 @@
 #include "fmgr.h"
 #include "hnsw.h"
 #include "hnswio.h"
+#include "hnswscreen.h"
 #include "hnswsearch.h"
 #include "sparsevec.h"
 #include "storage/bufmgr.h"
@@ -1164,19 +1165,25 @@ HnswLoadNeighborTidsAndHashSlow(BlockNumber neighborPage, OffsetNumber neighborO
  * When batch_out_ptr != NULL and missing blocks exist, starts async AIO reads without
  * waiting so caller can evaluate resident neighbors concurrently.
  */
-pg_noinline void
-HnswLoadUnvisitedRaw(BlockNumber neighborPage, OffsetNumber neighborOffno,
-					 uint8 level, uint8 version,
-					 HnswUnvisited * unvisited, int *unvisitedLength,
-					 visited_hash * v, Relation index, HnswSupport * support,
-					 int m, int lm, int lc,
-					 CalicoOptimisticSlot *slots_out, Size tuple_prefetch_bytes,
-					 Size min_valid_bytes, HnswElementTuple *etups_out,
-					 uint16 *etup_limits_out, CalicoAsyncBatch **batch_out_ptr)
+static pg_attribute_always_inline void
+HnswLoadUnvisitedBody(BlockNumber neighborPage, OffsetNumber neighborOffno,
+					  uint8 level, uint8 version,
+					  HnswUnvisited * unvisited, int *unvisitedLength,
+					  visited_hash * v, Relation index, HnswSupport * support,
+					  int m, int lm, int lc,
+					  CalicoOptimisticSlot *slots_out, Size tuple_prefetch_bytes,
+					  Size min_valid_bytes, HnswElementTuple *etups_out,
+					  uint16 *etup_limits_out, CalicoAsyncBatch **batch_out_ptr,
+					  uint64 screen_rel_hash, bool screen_active,
+					  uint64 *key_hashes_out)
 {
 	bool		use_prefetch = (calico_enable_optimistic_reads &&
 								hnsw_enable_prefetch &&
 								calico_is_active() && !RelationUsesLocalBuffers(index));
+	const bool	use_screen = (screen_active && use_prefetch && lc == 0 &&
+							  tuple_prefetch_bytes > 2048 &&
+							  hnsw_enable_screening && hnsw_screen_tags != NULL &&
+							  hnsw_screen_cpu_ok && key_hashes_out != NULL);
 	BlockNumber batch_blocknums[HNSW_MAX_M * 2];
 	uint16		linp_offs[HNSW_MAX_M * 2];
 	int			ulen = 0;
@@ -1188,13 +1195,18 @@ HnswLoadUnvisitedRaw(BlockNumber neighborPage, OffsetNumber neighborOffno,
 		(*batch_out_ptr)->num_ranges = 0;
 	}
 
-	if (!HnswCollectUnvisitedFromNeighbor(neighborPage, neighborOffno, level, version,
-										  NULL, unvisited, &ulen, v, index, support,
-										  m, lm, lc, use_prefetch,
-										  batch_blocknums, linp_offs))
+	if (!HnswCollectUnvisitedFromNeighborImpl(neighborPage, neighborOffno, level, version,
+											  NULL, unvisited, &ulen, v, index, support,
+											  m, lm, lc, use_prefetch && !use_screen,
+											  batch_blocknums, linp_offs,
+											  !use_screen, screen_rel_hash,
+											  use_screen, key_hashes_out))
 		return;
 
 	*unvisitedLength = ulen;
+	if (use_screen)
+		return;
+
 	if (likely(use_prefetch && ulen > 0))
 	{
 		int			count = ulen;
@@ -1312,6 +1324,43 @@ HnswLoadUnvisitedRaw(BlockNumber neighborPage, OffsetNumber neighborOffno,
 		if (unlikely(etup_limits_out != NULL && ulen > 0))
 			memset(etup_limits_out, 0, sizeof(uint16) * ulen);
 	}
+}
+
+pg_noinline void
+HnswLoadUnvisitedRaw(BlockNumber neighborPage, OffsetNumber neighborOffno,
+					 uint8 level, uint8 version,
+					 HnswUnvisited * unvisited, int *unvisitedLength,
+					 visited_hash * v, Relation index, HnswSupport * support,
+					 int m, int lm, int lc,
+					 CalicoOptimisticSlot *slots_out, Size tuple_prefetch_bytes,
+					 Size min_valid_bytes, HnswElementTuple *etups_out,
+					 uint16 *etup_limits_out, CalicoAsyncBatch **batch_out_ptr)
+{
+	HnswLoadUnvisitedBody(neighborPage, neighborOffno, level, version,
+						  unvisited, unvisitedLength, v, index, support,
+						  m, lm, lc, slots_out, tuple_prefetch_bytes,
+						  min_valid_bytes, etups_out, etup_limits_out,
+						  batch_out_ptr, 0, false, NULL);
+}
+
+pg_noinline void
+HnswLoadUnvisitedScreened(BlockNumber neighborPage, OffsetNumber neighborOffno,
+						  uint8 level, uint8 version,
+						  HnswUnvisited * unvisited, int *unvisitedLength,
+						  visited_hash * v, Relation index, HnswSupport * support,
+						  int m, int lm, int lc,
+						  CalicoOptimisticSlot *slots_out, Size tuple_prefetch_bytes,
+						  Size min_valid_bytes, HnswElementTuple *etups_out,
+						  uint16 *etup_limits_out, CalicoAsyncBatch **batch_out_ptr,
+						  uint64 screen_rel_hash, bool screen_active,
+						  uint64 *key_hashes_out)
+{
+	HnswLoadUnvisitedBody(neighborPage, neighborOffno, level, version,
+						  unvisited, unvisitedLength, v, index, support,
+						  m, lm, lc, slots_out, tuple_prefetch_bytes,
+						  min_valid_bytes, etups_out, etup_limits_out,
+						  batch_out_ptr, screen_rel_hash, screen_active,
+						  key_hashes_out);
 }
 
 static void

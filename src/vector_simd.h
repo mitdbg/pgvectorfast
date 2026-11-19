@@ -114,6 +114,86 @@
 		*(d2_out) = r2; \
 		*(d3_out) = r3; \
 	} while (0)
+
+#define VECTOR_INNER_PRODUCT_X2_CORE(dim, ax, b0, b1, d0_out, d1_out, PREF_STMT) \
+	do { \
+		int			i = 0; \
+		float		r0, r1; \
+		__m256		s00 = _mm256_setzero_ps(), s01 = _mm256_setzero_ps(); \
+		__m256		s10 = _mm256_setzero_ps(), s11 = _mm256_setzero_ps(); \
+		__m256		_sum0, _sum1, _h01; \
+		__m128		_s4; \
+		float		_tmp2[4]; \
+		for (; i + 16 <= (dim); i += 16) \
+		{ \
+			__m256		a0 = _mm256_loadu_ps((ax) + i); \
+			__m256		a1 = _mm256_loadu_ps((ax) + i + 8); \
+			s00 = _mm256_fmadd_ps(a0, _mm256_loadu_ps((b0) + i), s00); \
+			s01 = _mm256_fmadd_ps(a1, _mm256_loadu_ps((b0) + i + 8), s01); \
+			s10 = _mm256_fmadd_ps(a0, _mm256_loadu_ps((b1) + i), s10); \
+			s11 = _mm256_fmadd_ps(a1, _mm256_loadu_ps((b1) + i + 8), s11); \
+			PREF_STMT; \
+		} \
+		_sum0 = _mm256_add_ps(s00, s01); \
+		_sum1 = _mm256_add_ps(s10, s11); \
+		_h01 = _mm256_hadd_ps(_sum0, _sum1); \
+		_h01 = _mm256_hadd_ps(_h01, _h01); \
+		_s4 = _mm_add_ps(_mm256_castps256_ps128(_h01), _mm256_extractf128_ps(_h01, 1)); \
+		_mm_storeu_ps(_tmp2, _s4); \
+		r0 = _tmp2[0]; \
+		r1 = _tmp2[1]; \
+		for (; i < (dim); i++) \
+		{ \
+			float		av = (ax)[i]; \
+			r0 += av * (b0)[i]; \
+			r1 += av * (b1)[i]; \
+		} \
+		*(d0_out) = r0; \
+		*(d1_out) = r1; \
+	} while (0)
+
+#define VECTOR_L2_SQUARED_X2_CORE(dim, ax, b0, b1, d0_out, d1_out, PREF_STMT) \
+	do { \
+		int			i = 0; \
+		float		r0, r1; \
+		__m256		s00 = _mm256_setzero_ps(), s01 = _mm256_setzero_ps(); \
+		__m256		s10 = _mm256_setzero_ps(), s11 = _mm256_setzero_ps(); \
+		__m256		_sum0, _sum1, _h01; \
+		__m128		_s4; \
+		float		_tmp2[4]; \
+		for (; i + 16 <= (dim); i += 16) \
+		{ \
+			__m256		a0 = _mm256_loadu_ps((ax) + i); \
+			__m256		a1 = _mm256_loadu_ps((ax) + i + 8); \
+			__m256		t0 = _mm256_sub_ps(a0, _mm256_loadu_ps((b0) + i)); \
+			__m256		t1 = _mm256_sub_ps(a1, _mm256_loadu_ps((b0) + i + 8)); \
+			s00 = _mm256_fmadd_ps(t0, t0, s00); \
+			s01 = _mm256_fmadd_ps(t1, t1, s01); \
+			t0 = _mm256_sub_ps(a0, _mm256_loadu_ps((b1) + i)); \
+			t1 = _mm256_sub_ps(a1, _mm256_loadu_ps((b1) + i + 8)); \
+			s10 = _mm256_fmadd_ps(t0, t0, s10); \
+			s11 = _mm256_fmadd_ps(t1, t1, s11); \
+			PREF_STMT; \
+		} \
+		_sum0 = _mm256_add_ps(s00, s01); \
+		_sum1 = _mm256_add_ps(s10, s11); \
+		_h01 = _mm256_hadd_ps(_sum0, _sum1); \
+		_h01 = _mm256_hadd_ps(_h01, _h01); \
+		_s4 = _mm_add_ps(_mm256_castps256_ps128(_h01), _mm256_extractf128_ps(_h01, 1)); \
+		_mm_storeu_ps(_tmp2, _s4); \
+		r0 = _tmp2[0]; \
+		r1 = _tmp2[1]; \
+		for (; i < (dim); i++) \
+		{ \
+			float		av = (ax)[i]; \
+			float		d0 = av - (b0)[i]; \
+			float		d1 = av - (b1)[i]; \
+			r0 += d0 * d0; \
+			r1 += d1 * d1; \
+		} \
+		*(d0_out) = r0; \
+		*(d1_out) = r1; \
+	} while (0)
 #endif
 
 #if !defined(VECTOR_NATIVE_AVX_FMA) && defined(USE_DISPATCH)
@@ -169,7 +249,11 @@ extern void VectorInit(void);
 	} while (0)
 
 #define VECTOR_L2_SQUARED_AVX_FMA_IMPL(dim, ax, bx) \
-	VECTOR_L2_SQUARED_AVX_FMA_CORE(dim, ax, bx, do {} while (0))
+	VECTOR_L2_SQUARED_AVX_FMA_CORE(dim, ax, bx, \
+		do { \
+			if ((i & 32) == 0 && i + 128 < (dim)) \
+				__builtin_prefetch((bx) + i + 128, 0, 2); \
+		} while (0))
 
 #define VECTOR_L2_SQUARED_AVX_FMA_PREFETCH_IMPL(dim, ax, bx, pref_bx) \
 	VECTOR_L2_SQUARED_AVX_FMA_CORE(dim, ax, bx, \
@@ -212,7 +296,11 @@ extern void VectorInit(void);
 	} while (0)
 
 #define VECTOR_INNER_PRODUCT_AVX_FMA_IMPL(dim, ax, bx) \
-	VECTOR_INNER_PRODUCT_AVX_FMA_CORE(dim, ax, bx, do {} while (0))
+	VECTOR_INNER_PRODUCT_AVX_FMA_CORE(dim, ax, bx, \
+		do { \
+			if ((i & 32) == 0 && i + 128 < (dim)) \
+				__builtin_prefetch((bx) + i + 128, 0, 2); \
+		} while (0))
 
 #define VECTOR_INNER_PRODUCT_AVX_FMA_PREFETCH_IMPL(dim, ax, bx, pref_bx) \
 	VECTOR_INNER_PRODUCT_AVX_FMA_CORE(dim, ax, bx, \
@@ -319,12 +407,51 @@ VectorInnerProductAvxFmaPrefetchInline(int dim, const float *ax, const float *bx
 
 #if defined(VECTOR_SIMD_X4_ATTR)
 VECTOR_SIMD_X4_ATTR static inline void
+VectorInnerProductX2AvxFmaInline(int dim, const float *ax,
+								 const float *b0, const float *b1,
+								 float *d0, float *d1)
+{
+	VECTOR_INNER_PRODUCT_X2_CORE(dim, ax, b0, b1, d0, d1,
+		do {
+			if ((i & 48) == 0 && i + 128 < dim)
+			{
+				__builtin_prefetch(b0 + i + 128, 0, 2);
+				__builtin_prefetch(b1 + i + 128, 0, 2);
+			}
+		} while (0));
+}
+
+VECTOR_SIMD_X4_ATTR static inline void
+VectorL2SquaredX2AvxFmaInline(int dim, const float *ax,
+							   const float *b0, const float *b1,
+							   float *d0, float *d1)
+{
+	VECTOR_L2_SQUARED_X2_CORE(dim, ax, b0, b1, d0, d1,
+		do {
+			if ((i & 48) == 0 && i + 128 < dim)
+			{
+				__builtin_prefetch(b0 + i + 128, 0, 2);
+				__builtin_prefetch(b1 + i + 128, 0, 2);
+			}
+		} while (0));
+}
+
+VECTOR_SIMD_X4_ATTR static inline void
 VectorInnerProductX4AvxFmaInline(int dim, const float *ax,
 								 const float *b0, const float *b1,
 								 const float *b2, const float *b3,
 								 float *d0, float *d1, float *d2, float *d3)
 {
-	VECTOR_INNER_PRODUCT_X4_CORE(dim, ax, b0, b1, b2, b3, d0, d1, d2, d3, do {} while (0));
+	VECTOR_INNER_PRODUCT_X4_CORE(dim, ax, b0, b1, b2, b3, d0, d1, d2, d3,
+		do {
+			if ((i & 48) == 0 && i + 128 < dim)
+			{
+				__builtin_prefetch(b0 + i + 128, 0, 2);
+				__builtin_prefetch(b1 + i + 128, 0, 2);
+				__builtin_prefetch(b2 + i + 128, 0, 2);
+				__builtin_prefetch(b3 + i + 128, 0, 2);
+			}
+		} while (0));
 }
 
 VECTOR_SIMD_X4_ATTR static inline void
@@ -337,10 +464,13 @@ VectorInnerProductX4AvxFmaPrefetchInline(int dim, const float *ax,
 {
 	VECTOR_INNER_PRODUCT_X4_CORE(dim, ax, b0, b1, b2, b3, d0, d1, d2, d3,
 		do {
-			__builtin_prefetch(nb0 + i, 0, 2);
-			__builtin_prefetch(nb1 + i, 0, 2);
-			__builtin_prefetch(nb2 + i, 0, 2);
-			__builtin_prefetch(nb3 + i, 0, 2);
+			if ((i & 48) == 0)
+			{
+				__builtin_prefetch(nb0 + i, 0, 2);
+				__builtin_prefetch(nb1 + i, 0, 2);
+				__builtin_prefetch(nb2 + i, 0, 2);
+				__builtin_prefetch(nb3 + i, 0, 2);
+			}
 		} while (0));
 }
 
@@ -350,7 +480,16 @@ VectorL2SquaredX4AvxFmaInline(int dim, const float *ax,
 							   const float *b2, const float *b3,
 							   float *d0, float *d1, float *d2, float *d3)
 {
-	VECTOR_L2_SQUARED_X4_CORE(dim, ax, b0, b1, b2, b3, d0, d1, d2, d3, do {} while (0));
+	VECTOR_L2_SQUARED_X4_CORE(dim, ax, b0, b1, b2, b3, d0, d1, d2, d3,
+		do {
+			if ((i & 48) == 0 && i + 128 < dim)
+			{
+				__builtin_prefetch(b0 + i + 128, 0, 2);
+				__builtin_prefetch(b1 + i + 128, 0, 2);
+				__builtin_prefetch(b2 + i + 128, 0, 2);
+				__builtin_prefetch(b3 + i + 128, 0, 2);
+			}
+		} while (0));
 }
 
 VECTOR_SIMD_X4_ATTR static inline void
@@ -363,10 +502,13 @@ VectorL2SquaredX4AvxFmaPrefetchInline(int dim, const float *ax,
 {
 	VECTOR_L2_SQUARED_X4_CORE(dim, ax, b0, b1, b2, b3, d0, d1, d2, d3,
 		do {
-			__builtin_prefetch(nb0 + i, 0, 2);
-			__builtin_prefetch(nb1 + i, 0, 2);
-			__builtin_prefetch(nb2 + i, 0, 2);
-			__builtin_prefetch(nb3 + i, 0, 2);
+			if ((i & 48) == 0)
+			{
+				__builtin_prefetch(nb0 + i, 0, 2);
+				__builtin_prefetch(nb1 + i, 0, 2);
+				__builtin_prefetch(nb2 + i, 0, 2);
+				__builtin_prefetch(nb3 + i, 0, 2);
+			}
 		} while (0));
 }
 #undef VECTOR_SIMD_X4_ATTR

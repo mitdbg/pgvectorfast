@@ -1,0 +1,156 @@
+use strict;
+use warnings FATAL => 'all';
+use PostgreSQL::Test::Cluster;
+use PostgreSQL::Test::Utils;
+use Test::More;
+
+# Verify 3-stage [b3 | b2 | lo2] high-dim RaBitQ screening cache correctness
+# across L2, IP, and Cosine operators and concurrent INSERT/UPDATE/DELETE/VACUUM
+# invalidation (blk_gen + optimistic seq lock).
+
+sub make_unit_vec
+{
+	my ($dim, $seed) = @_;
+	my @raw = map { sin($seed * 0.13 + ($_ % 32) * 0.21) + 0.15 * cos($_ * 0.19 - $seed) } (1 .. $dim);
+	my $norm = 0.0;
+	$norm += $_ * $_ for @raw;
+	$norm = sqrt($norm);
+	return '[' . join(',', map { sprintf('%.6f', $_ / $norm) } @raw) . ']';
+}
+
+my $node = PostgreSQL::Test::Cluster->new('screen_concurrent');
+$node->init;
+$node->append_conf('postgresql.conf',
+	"shared_preload_libraries = 'vectorfast'\nshared_buffers = '32MB'\nhnsw.screen_cache_mb = 4\nautovacuum = off\njit = off\n");
+$node->start;
+
+$node->safe_psql('postgres', 'CREATE EXTENSION vectorfast;');
+is($node->safe_psql('postgres', 'SELECT calico.status();'), 'calico',
+	'screening test node activates Calico');
+is($node->safe_psql('postgres', 'SHOW hnsw.screen_cache_mb;'), '4',
+	'hnsw.screen_cache_mb GUC configured to 4');
+
+$node->safe_psql('postgres', q{
+	SELECT setseed(0.424242);
+	CREATE SEQUENCE scr_seq START 10000;
+	CREATE TABLE items_768 (
+		id integer PRIMARY KEY,
+		v vector(768) NOT NULL
+	) WITH (autovacuum_enabled = false);
+	WITH raw AS (
+		SELECT i,
+			   ARRAY(
+				   SELECT (sin(i * 0.13 + (j % 32) * 0.21) + (random() - 0.5) * 0.25)::real
+				   FROM generate_series(1, 768) j
+				   WHERE i > 0
+			   ) AS a
+		FROM generate_series(1, 700) i
+	)
+	INSERT INTO items_768
+	SELECT i,
+		   ARRAY(
+			   SELECT (val / sqrt(norm_sq))::real
+			   FROM unnest(a) AS val,
+					LATERAL (SELECT sum(x * x) AS norm_sq FROM unnest(a) AS x) n
+		   )::vector(768)
+	FROM raw;
+	CREATE INDEX items_768_l2_idx ON items_768 USING hnsw (v vector_l2_ops)
+		WITH (m = 16, ef_construction = 64);
+	CREATE INDEX items_768_ip_idx ON items_768 USING hnsw (v vector_ip_ops)
+		WITH (m = 16, ef_construction = 64);
+	CREATE INDEX items_768_cos_idx ON items_768 USING hnsw (v vector_cosine_ops)
+		WITH (m = 16, ef_construction = 64);
+});
+
+my @ops = ('<->', '<#>', '<=>');
+for my $op (@ops)
+{
+	my $hits_screen = 0;
+	my $exact_top1 = 0;
+	my $match_off = 0;
+	for my $s (1 .. 6)
+	{
+		my $qv = make_unit_vec(768, $s * 1.31);
+		my @seq = split("\n", $node->safe_psql('postgres', qq{
+			SET enable_seqscan = on;
+			SET enable_indexscan = off;
+			SELECT id FROM items_768 ORDER BY v $op '$qv' LIMIT 10;
+		}));
+		my %truth = map { $_ => 1 } @seq;
+
+		my @off = split("\n", $node->safe_psql('postgres', qq{
+			SET enable_seqscan = off;
+			SET hnsw.enable_screening = off;
+			SET hnsw.ef_search = 96;
+			SELECT id FROM items_768 ORDER BY v $op '$qv' LIMIT 10;
+		}));
+		my %off_set = map { $_ => 1 } @off;
+
+		# First query populates screening slots; second exercises hit path.
+		my @on = split("\n", $node->safe_psql('postgres', qq{
+			SET enable_seqscan = off;
+			SET hnsw.enable_screening = on;
+			SET hnsw.ef_search = 96;
+			SELECT id FROM items_768 ORDER BY v $op '$qv' LIMIT 10;
+			SELECT id FROM items_768 ORDER BY v $op '$qv' LIMIT 10;
+		}));
+		my @on2 = @on[10 .. 19];
+		is(scalar(@on2), 10, "screened $op query $s returns 10 rows");
+		$exact_top1++ if defined($on2[0]) && defined($seq[0]) && $on2[0] eq $seq[0];
+		$hits_screen += scalar grep { exists $truth{$_} } @on2;
+		$match_off += scalar grep { exists $off_set{$_} } @on2;
+	}
+	cmp_ok($match_off / 60, '>=', 0.95, "screened top-10 matches unscreened >= 0.95 for $op");
+	cmp_ok($hits_screen / 60, '>=', 0.90, "screened recall $op >= 0.90");
+	cmp_ok($exact_top1, '>=', 5, "screened top-1 accuracy $op >= 5/6");
+}
+
+my $q768 = make_unit_vec(768, 9.73);
+my $rand768_expr = "ARRAY[" . join(',', map { '(random() - 0.5)::real' } (1 .. 768)) . "]::vector(768)";
+
+$node->pgbench(
+	'--no-vacuum --client=6 --jobs=3 --time=5',
+	0,
+	[qr{actually processed}],
+	[qr{^$}],
+	'6-client concurrent INSERT/UPDATE/DELETE/VACUUM + screened L2/IP/Cosine scans',
+	{
+		'052_insert@60' => "INSERT INTO items_768 (id, v) VALUES (nextval('scr_seq'), l2_normalize($rand768_expr));",
+		'052_update@40' => "UPDATE items_768 SET v = l2_normalize($rand768_expr) WHERE id = 1 + floor(random() * 500)::int;",
+		'052_delete@40' => "DELETE FROM items_768 WHERE id = (SELECT id FROM items_768 WHERE id > 300 ORDER BY random() LIMIT 1);",
+		'052_vacuum@6'  => "VACUUM items_768;",
+		'052_l2@120'    => "SET enable_seqscan = off; SET hnsw.enable_screening = on; SET hnsw.ef_search = 48; WITH r AS (SELECT id FROM items_768 ORDER BY v <-> '$q768' LIMIT 10) SELECT 1 / CASE WHEN count(*) = 10 AND count(DISTINCT id) = 10 THEN 1 ELSE 0 END FROM r;",
+		'052_ip@120'    => "SET enable_seqscan = off; SET hnsw.enable_screening = on; SET hnsw.ef_search = 48; WITH r AS (SELECT id FROM items_768 ORDER BY v <#> '$q768' LIMIT 10) SELECT 1 / CASE WHEN count(*) = 10 AND count(DISTINCT id) = 10 THEN 1 ELSE 0 END FROM r;",
+		'052_cos@120'   => "SET enable_seqscan = off; SET hnsw.enable_screening = on; SET hnsw.ef_search = 48; WITH r AS (SELECT id FROM items_768 ORDER BY v <=> '$q768' LIMIT 10) SELECT 1 / CASE WHEN count(*) = 10 AND count(DISTINCT id) = 10 THEN 1 ELSE 0 END FROM r;"
+	}
+);
+
+is($node->safe_psql('postgres',
+	"SELECT (calico.pool_statistics()->>'mapping_mismatches')::bigint;"),
+	'0', 'concurrent screened workload leaves 0 Calico mapping mismatches');
+
+for my $op (@ops)
+{
+	my $hits = 0;
+	for my $s (1 .. 4)
+	{
+		my $qv = make_unit_vec(768, $s * 2.17 + 0.5);
+		my %truth = map { $_ => 1 } split("\n", $node->safe_psql('postgres', qq{
+			SET enable_seqscan = on;
+			SET enable_indexscan = off;
+			SELECT id FROM items_768 ORDER BY v $op '$qv' LIMIT 10;
+		}));
+		my @got = split("\n", $node->safe_psql('postgres', qq{
+			SET enable_seqscan = off;
+			SET hnsw.enable_screening = on;
+			SET hnsw.ef_search = 64;
+			SELECT id FROM items_768 ORDER BY v $op '$qv' LIMIT 10;
+		}));
+		is(scalar(@got), 10, "post-stress screened $op seed $s returns 10 rows");
+		$hits += scalar grep { exists $truth{$_} } @got;
+	}
+	cmp_ok($hits / 40, '>=', 0.90, "post-stress screened recall $op >= 0.90");
+}
+
+$node->stop;
+done_testing();
