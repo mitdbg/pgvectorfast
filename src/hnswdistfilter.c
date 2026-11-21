@@ -2052,6 +2052,131 @@ HnswSpectralRecomputeBasisAvx2(HnswSpectralRelState *rel)
 }
 
 HNSW_DIST_FILTER_TARGET_AVX2
+static void
+HnswSpectralProjectAndSubtractAvx2(const float *x_in,
+								   const float basis[HNSW_SPECTRAL_RANK][HNSW_DIST_FILTER_MAX_DIM],
+								   int dim, float *top_out, float *res_out,
+								   float scale_deq, const int8 *top_i8)
+{
+	/* Compute top_out[0..31] 4 rows at a time to reuse x_in in L1/registers */
+	for (int k = 0; k < HNSW_SPECTRAL_RANK; k += 4)
+	{
+		const float *u0 = basis[k + 0];
+		const float *u1 = basis[k + 1];
+		const float *u2 = basis[k + 2];
+		const float *u3 = basis[k + 3];
+		__m256		a0 = _mm256_setzero_ps();
+		__m256		a1 = _mm256_setzero_ps();
+		__m256		a2 = _mm256_setzero_ps();
+		__m256		a3 = _mm256_setzero_ps();
+		float		t0[8], t1[8], t2[8], t3[8];
+		float		s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+		int			i;
+
+		for (i = 0; i + 8 <= dim; i += 8)
+		{
+			__m256		vx = _mm256_loadu_ps(x_in + i);
+
+			a0 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(u0 + i), a0);
+			a1 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(u1 + i), a1);
+			a2 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(u2 + i), a2);
+			a3 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(u3 + i), a3);
+		}
+		_mm256_storeu_ps(t0, a0);
+		_mm256_storeu_ps(t1, a1);
+		_mm256_storeu_ps(t2, a2);
+		_mm256_storeu_ps(t3, a3);
+		for (int j = 0; j < 8; j++)
+		{
+			s0 += t0[j];
+			s1 += t1[j];
+			s2 += t2[j];
+			s3 += t3[j];
+		}
+		for (; i < dim; i++)
+		{
+			float		vx = x_in[i];
+
+			s0 += vx * u0[i];
+			s1 += vx * u1[i];
+			s2 += vx * u2[i];
+			s3 += vx * u3[i];
+		}
+		top_out[k + 0] = s0;
+		top_out[k + 1] = s1;
+		top_out[k + 2] = s2;
+		top_out[k + 3] = s3;
+	}
+
+	if (res_out != NULL && top_i8 == NULL)
+	{
+		memcpy(res_out, x_in, (Size) dim * sizeof(float));
+		for (int k = 0; k < HNSW_SPECTRAL_RANK; k += 4)
+		{
+			__m256		v0 = _mm256_set1_ps(top_out[k + 0]);
+			__m256		v1 = _mm256_set1_ps(top_out[k + 1]);
+			__m256		v2 = _mm256_set1_ps(top_out[k + 2]);
+			__m256		v3 = _mm256_set1_ps(top_out[k + 3]);
+			const float *u0 = basis[k + 0];
+			const float *u1 = basis[k + 1];
+			const float *u2 = basis[k + 2];
+			const float *u3 = basis[k + 3];
+			int			i;
+
+			for (i = 0; i + 8 <= dim; i += 8)
+			{
+				__m256		vr = _mm256_loadu_ps(res_out + i);
+
+				vr = _mm256_fnmadd_ps(v0, _mm256_loadu_ps(u0 + i), vr);
+				vr = _mm256_fnmadd_ps(v1, _mm256_loadu_ps(u1 + i), vr);
+				vr = _mm256_fnmadd_ps(v2, _mm256_loadu_ps(u2 + i), vr);
+				vr = _mm256_fnmadd_ps(v3, _mm256_loadu_ps(u3 + i), vr);
+				_mm256_storeu_ps(res_out + i, vr);
+			}
+			for (; i < dim; i++)
+				res_out[i] -= top_out[k + 0] * u0[i] + top_out[k + 1] * u1[i] +
+					top_out[k + 2] * u2[i] + top_out[k + 3] * u3[i];
+		}
+	}
+	(void) scale_deq;
+}
+
+HNSW_DIST_FILTER_TARGET_AVX2
+static void
+HnswSpectralSubtractI8Avx2(const float *x_in,
+						   const float basis[HNSW_SPECTRAL_RANK][HNSW_DIST_FILTER_MAX_DIM],
+						   int dim, float scale_top, const int8 *top_i8, float *res_out)
+{
+	memcpy(res_out, x_in, (Size) dim * sizeof(float));
+	for (int k = 0; k < HNSW_SPECTRAL_RANK; k += 4)
+	{
+		__m256		v0 = _mm256_set1_ps((float) top_i8[k + 0] * scale_top);
+		__m256		v1 = _mm256_set1_ps((float) top_i8[k + 1] * scale_top);
+		__m256		v2 = _mm256_set1_ps((float) top_i8[k + 2] * scale_top);
+		__m256		v3 = _mm256_set1_ps((float) top_i8[k + 3] * scale_top);
+		const float *u0 = basis[k + 0];
+		const float *u1 = basis[k + 1];
+		const float *u2 = basis[k + 2];
+		const float *u3 = basis[k + 3];
+		int			i;
+
+		for (i = 0; i + 8 <= dim; i += 8)
+		{
+			__m256		vr = _mm256_loadu_ps(res_out + i);
+
+			vr = _mm256_fnmadd_ps(v0, _mm256_loadu_ps(u0 + i), vr);
+			vr = _mm256_fnmadd_ps(v1, _mm256_loadu_ps(u1 + i), vr);
+			vr = _mm256_fnmadd_ps(v2, _mm256_loadu_ps(u2 + i), vr);
+			vr = _mm256_fnmadd_ps(v3, _mm256_loadu_ps(u3 + i), vr);
+			_mm256_storeu_ps(res_out + i, vr);
+		}
+		for (; i < dim; i++)
+			res_out[i] -= ((float) top_i8[k + 0] * u0[i] + (float) top_i8[k + 1] * u1[i] +
+						   (float) top_i8[k + 2] * u2[i] + (float) top_i8[k + 3] * u3[i]) * scale_top;
+	}
+}
+
+HNSW_DIST_FILTER_TARGET_AVX2
 static inline uint32
 HnswSpectralEnsureLocalCacheAvx2(Oid dbOid, RelFileNumber relNode, int dim,
 								 const HnswSpectralEpochData *ep)
@@ -2117,13 +2242,12 @@ HnswSpectralObserveVectorAvx2(Oid dbOid, RelFileNumber relNode, uint16 dim, cons
 	}
 	HnswSpectralCvtF32ToFp16Avx2(x_vec, rel->reservoir_fp16[slot_idx], (int) dim);
 
-	/* Progressive warmup at 128, 512, 4096, then drift-check every 8192 updates */
-	if ((rel->curr_epoch == 0 && rel->res_count >= 128) ||
+	/* Clean 2-stage warmup at 256 and 512, then rare drift-check every 32768 inserts */
+	if ((rel->curr_epoch == 0 && rel->res_count >= 256) ||
 		(rel->curr_epoch == 1 && rel->res_count >= 512) ||
-		(rel->curr_epoch == 2 && seen >= 4096ULL) ||
-		(seen - (uint64) rel->last_recompute_seen >= 8192ULL))
+		(seen - (uint64) rel->last_recompute_seen >= 32768ULL))
 	{
-		bool		need_recompute = (rel->curr_epoch < 3);
+		bool		need_recompute = (rel->curr_epoch < 2);
 
 		if (!need_recompute && rel->epochs[rel->active_epoch_idx].valid)
 		{
@@ -2140,12 +2264,8 @@ HnswSpectralObserveVectorAvx2(Oid dbOid, RelFileNumber relNode, uint16 dim, cons
 					HnswSpectralCvtFp16ToF32Avx2(cur->U_r_fp16[k], hnsw_sp_Q[k], (int) dim);
 				eta_now = HnswSpectralEvalEnergyAvx2(rel, (int) rel->res_count, (int) dim,
 													 hnsw_sp_Q, hnsw_sp_mu, &e_tot);
-				if (eta_now < tau * 0.80f || eta_now < cur->eta_captured * 0.80f)
+				if (eta_now < tau * 0.70f || eta_now < cur->eta_captured * 0.65f)
 					need_recompute = true;
-			}
-			else
-			{
-				need_recompute = true;
 			}
 		}
 
@@ -2229,18 +2349,19 @@ HnswSpectralPrepareEpochAvx2(const HnswDistFilterQuery *sq,
 			memcpy(q_work, sq->q_raw, (Size) dim * sizeof(float));
 		}
 
-		memcpy(q_res, q_work, (Size) dim * sizeof(float));
 		if (ep->r_active)
 		{
 			float		absmax_top = 0.0f;
 			float		inv_s;
 
+			HnswSpectralProjectAndSubtractAvx2(q_work, hnsw_sp_cache_Ur[cslot], dim,
+											   q_top, q_res, 0.0f, NULL);
 			for (int k = 0; k < HNSW_SPECTRAL_RANK; k++)
 			{
-				q_top[k] = HnswSpectralDotF32Avx2(q_work, hnsw_sp_cache_Ur[cslot][k], dim);
-				if (fabsf(q_top[k]) > absmax_top)
-					absmax_top = fabsf(q_top[k]);
-				HnswSpectralAxpyF32Avx2(q_res, -q_top[k], hnsw_sp_cache_Ur[cslot][k], dim);
+				float		av = fabsf(q_top[k]);
+
+				if (av > absmax_top)
+					absmax_top = av;
 			}
 		qp->q_scale_top = (absmax_top > 1e-20f) ? (absmax_top / 127.0f) : 0.0f;
 		inv_s = (absmax_top > 1e-20f) ? (127.0f / absmax_top) : 0.0f;
@@ -2257,6 +2378,7 @@ HnswSpectralPrepareEpochAvx2(const HnswDistFilterQuery *sq,
 	}
 	else
 	{
+		memcpy(q_res, q_work, (Size) dim * sizeof(float));
 		qp->q_scale_top = 0.0f;
 	}
 	}
@@ -2392,39 +2514,40 @@ HnswSpectralEncodeSlotAvx2(const HnswDistFilterQuery *sq, const float *x_src,
 		memcpy(x_work, x_src, (Size) dim * sizeof(float));
 	}
 
-	memcpy(x_res, x_work, (Size) dim * sizeof(float));
 	if (r_active)
 	{
 		float		absmax_top = 0.0f;
 		float		inv_s;
 
+		HnswSpectralProjectAndSubtractAvx2(x_work, hnsw_sp_cache_Ur[cslot], dim,
+										   x_top, NULL, 0.0f, NULL);
 		for (int k = 0; k < HNSW_SPECTRAL_RANK; k++)
 		{
-			x_top[k] = HnswSpectralDotF32Avx2(x_work, hnsw_sp_cache_Ur[cslot][k], dim);
-			if (fabsf(x_top[k]) > absmax_top)
-				absmax_top = fabsf(x_top[k]);
+			float		av = fabsf(x_top[k]);
+
+			if (av > absmax_top)
+				absmax_top = av;
 		}
 		scale_top = (absmax_top > 1e-20f) ? (absmax_top / 127.0f) : 0.0f;
 		inv_s = (absmax_top > 1e-20f) ? (127.0f / absmax_top) : 0.0f;
 		for (int k = 0; k < HNSW_SPECTRAL_RANK; k++)
 		{
 			int32		xi = (int32) lrintf(x_top[k] * inv_s);
-			float		deq;
 
 			if (xi < -127)
 				xi = -127;
 			else if (xi > 127)
 				xi = 127;
 			x_top_i8[k] = (int8) xi;
-			deq = (float) xi * scale_top;
-			if (deq != 0.0f)
-				HnswSpectralAxpyF32Avx2(x_res, -deq, hnsw_sp_cache_Ur[cslot][k], dim);
 		}
+		HnswSpectralSubtractI8Avx2(x_work, hnsw_sp_cache_Ur[cslot], dim,
+								   scale_top, x_top_i8, x_res);
 		memcpy(slot->payload, x_top_i8, HNSW_SPECTRAL_RANK);
 		res_dst = slot->payload + HNSW_SPECTRAL_RANK;
 	}
 	else
 	{
+		memcpy(x_res, x_work, (Size) dim * sizeof(float));
 		res_dst = slot->payload;
 	}
 
