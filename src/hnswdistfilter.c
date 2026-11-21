@@ -756,6 +756,8 @@ HnswDistFilterInsertAvx2(const HnswDistFilterQuery *sq,
 	float		tmpf[8];
 	int			i;
 	int			g;
+	bool		ok1;
+	bool		ok2;
 
 	if (unlikely(!sq->active || hnsw_dist_filter_tags == NULL ||
 				 hnsw_dist_filter_arena == NULL || hnsw_dist_filter_blk_gen == NULL ||
@@ -767,9 +769,6 @@ HnswDistFilterInsertAvx2(const HnswDistFilterQuery *sq,
 	cur_gen = HnswDistFilterReadBlkGen(sq->rel_hash, blkno);
 	if (unlikely((cur_gen & UINT64CONST(0xFFFF)) != 0))
 		return;
-
-	bool		ok1;
-	bool		ok2;
 
 	h_l1 = HnswDistFilterKeyHashFromTid48(sq->rel_hash, ((uint64) blkno << 16) | (uint64) offno);
 	h = is_l2_tier ? HnswDistFilterL2HashFromL1(h_l1) : h_l1;
@@ -2058,19 +2057,27 @@ HnswSpectralProjectAndSubtractAvx2(const float *x_in,
 								   int dim, float *top_out, float *res_out,
 								   float scale_deq, const int8 *top_i8)
 {
-	/* Compute top_out[0..31] 4 rows at a time to reuse x_in in L1/registers */
-	for (int k = 0; k < HNSW_SPECTRAL_RANK; k += 4)
+	/* Compute top_out[0..31] 8 rows at a time to halve x_in memory passes */
+	for (int k = 0; k < HNSW_SPECTRAL_RANK; k += 8)
 	{
 		const float *u0 = basis[k + 0];
 		const float *u1 = basis[k + 1];
 		const float *u2 = basis[k + 2];
 		const float *u3 = basis[k + 3];
+		const float *u4 = basis[k + 4];
+		const float *u5 = basis[k + 5];
+		const float *u6 = basis[k + 6];
+		const float *u7 = basis[k + 7];
 		__m256		a0 = _mm256_setzero_ps();
 		__m256		a1 = _mm256_setzero_ps();
 		__m256		a2 = _mm256_setzero_ps();
 		__m256		a3 = _mm256_setzero_ps();
-		float		t0[8], t1[8], t2[8], t3[8];
-		float		s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+		__m256		a4 = _mm256_setzero_ps();
+		__m256		a5 = _mm256_setzero_ps();
+		__m256		a6 = _mm256_setzero_ps();
+		__m256		a7 = _mm256_setzero_ps();
+		float		t[8][8];
+		float		s[8] = {0};
 		int			i;
 
 		for (i = 0; i + 8 <= dim; i += 8)
@@ -2081,46 +2088,60 @@ HnswSpectralProjectAndSubtractAvx2(const float *x_in,
 			a1 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(u1 + i), a1);
 			a2 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(u2 + i), a2);
 			a3 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(u3 + i), a3);
+			a4 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(u4 + i), a4);
+			a5 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(u5 + i), a5);
+			a6 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(u6 + i), a6);
+			a7 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(u7 + i), a7);
 		}
-		_mm256_storeu_ps(t0, a0);
-		_mm256_storeu_ps(t1, a1);
-		_mm256_storeu_ps(t2, a2);
-		_mm256_storeu_ps(t3, a3);
-		for (int j = 0; j < 8; j++)
-		{
-			s0 += t0[j];
-			s1 += t1[j];
-			s2 += t2[j];
-			s3 += t3[j];
-		}
+		_mm256_storeu_ps(t[0], a0);
+		_mm256_storeu_ps(t[1], a1);
+		_mm256_storeu_ps(t[2], a2);
+		_mm256_storeu_ps(t[3], a3);
+		_mm256_storeu_ps(t[4], a4);
+		_mm256_storeu_ps(t[5], a5);
+		_mm256_storeu_ps(t[6], a6);
+		_mm256_storeu_ps(t[7], a7);
+		for (int r = 0; r < 8; r++)
+			for (int j = 0; j < 8; j++)
+				s[r] += t[r][j];
 		for (; i < dim; i++)
 		{
 			float		vx = x_in[i];
 
-			s0 += vx * u0[i];
-			s1 += vx * u1[i];
-			s2 += vx * u2[i];
-			s3 += vx * u3[i];
+			s[0] += vx * u0[i];
+			s[1] += vx * u1[i];
+			s[2] += vx * u2[i];
+			s[3] += vx * u3[i];
+			s[4] += vx * u4[i];
+			s[5] += vx * u5[i];
+			s[6] += vx * u6[i];
+			s[7] += vx * u7[i];
 		}
-		top_out[k + 0] = s0;
-		top_out[k + 1] = s1;
-		top_out[k + 2] = s2;
-		top_out[k + 3] = s3;
+		for (int r = 0; r < 8; r++)
+			top_out[k + r] = s[r];
 	}
 
 	if (res_out != NULL && top_i8 == NULL)
 	{
 		memcpy(res_out, x_in, (Size) dim * sizeof(float));
-		for (int k = 0; k < HNSW_SPECTRAL_RANK; k += 4)
+		for (int k = 0; k < HNSW_SPECTRAL_RANK; k += 8)
 		{
 			__m256		v0 = _mm256_set1_ps(top_out[k + 0]);
 			__m256		v1 = _mm256_set1_ps(top_out[k + 1]);
 			__m256		v2 = _mm256_set1_ps(top_out[k + 2]);
 			__m256		v3 = _mm256_set1_ps(top_out[k + 3]);
+			__m256		v4 = _mm256_set1_ps(top_out[k + 4]);
+			__m256		v5 = _mm256_set1_ps(top_out[k + 5]);
+			__m256		v6 = _mm256_set1_ps(top_out[k + 6]);
+			__m256		v7 = _mm256_set1_ps(top_out[k + 7]);
 			const float *u0 = basis[k + 0];
 			const float *u1 = basis[k + 1];
 			const float *u2 = basis[k + 2];
 			const float *u3 = basis[k + 3];
+			const float *u4 = basis[k + 4];
+			const float *u5 = basis[k + 5];
+			const float *u6 = basis[k + 6];
+			const float *u7 = basis[k + 7];
 			int			i;
 
 			for (i = 0; i + 8 <= dim; i += 8)
@@ -2131,11 +2152,17 @@ HnswSpectralProjectAndSubtractAvx2(const float *x_in,
 				vr = _mm256_fnmadd_ps(v1, _mm256_loadu_ps(u1 + i), vr);
 				vr = _mm256_fnmadd_ps(v2, _mm256_loadu_ps(u2 + i), vr);
 				vr = _mm256_fnmadd_ps(v3, _mm256_loadu_ps(u3 + i), vr);
+				vr = _mm256_fnmadd_ps(v4, _mm256_loadu_ps(u4 + i), vr);
+				vr = _mm256_fnmadd_ps(v5, _mm256_loadu_ps(u5 + i), vr);
+				vr = _mm256_fnmadd_ps(v6, _mm256_loadu_ps(u6 + i), vr);
+				vr = _mm256_fnmadd_ps(v7, _mm256_loadu_ps(u7 + i), vr);
 				_mm256_storeu_ps(res_out + i, vr);
 			}
 			for (; i < dim; i++)
 				res_out[i] -= top_out[k + 0] * u0[i] + top_out[k + 1] * u1[i] +
-					top_out[k + 2] * u2[i] + top_out[k + 3] * u3[i];
+					top_out[k + 2] * u2[i] + top_out[k + 3] * u3[i] +
+					top_out[k + 4] * u4[i] + top_out[k + 5] * u5[i] +
+					top_out[k + 6] * u6[i] + top_out[k + 7] * u7[i];
 		}
 	}
 	(void) scale_deq;
@@ -2148,16 +2175,24 @@ HnswSpectralSubtractI8Avx2(const float *x_in,
 						   int dim, float scale_top, const int8 *top_i8, float *res_out)
 {
 	memcpy(res_out, x_in, (Size) dim * sizeof(float));
-	for (int k = 0; k < HNSW_SPECTRAL_RANK; k += 4)
+	for (int k = 0; k < HNSW_SPECTRAL_RANK; k += 8)
 	{
 		__m256		v0 = _mm256_set1_ps((float) top_i8[k + 0] * scale_top);
 		__m256		v1 = _mm256_set1_ps((float) top_i8[k + 1] * scale_top);
 		__m256		v2 = _mm256_set1_ps((float) top_i8[k + 2] * scale_top);
 		__m256		v3 = _mm256_set1_ps((float) top_i8[k + 3] * scale_top);
+		__m256		v4 = _mm256_set1_ps((float) top_i8[k + 4] * scale_top);
+		__m256		v5 = _mm256_set1_ps((float) top_i8[k + 5] * scale_top);
+		__m256		v6 = _mm256_set1_ps((float) top_i8[k + 6] * scale_top);
+		__m256		v7 = _mm256_set1_ps((float) top_i8[k + 7] * scale_top);
 		const float *u0 = basis[k + 0];
 		const float *u1 = basis[k + 1];
 		const float *u2 = basis[k + 2];
 		const float *u3 = basis[k + 3];
+		const float *u4 = basis[k + 4];
+		const float *u5 = basis[k + 5];
+		const float *u6 = basis[k + 6];
+		const float *u7 = basis[k + 7];
 		int			i;
 
 		for (i = 0; i + 8 <= dim; i += 8)
@@ -2168,11 +2203,17 @@ HnswSpectralSubtractI8Avx2(const float *x_in,
 			vr = _mm256_fnmadd_ps(v1, _mm256_loadu_ps(u1 + i), vr);
 			vr = _mm256_fnmadd_ps(v2, _mm256_loadu_ps(u2 + i), vr);
 			vr = _mm256_fnmadd_ps(v3, _mm256_loadu_ps(u3 + i), vr);
+			vr = _mm256_fnmadd_ps(v4, _mm256_loadu_ps(u4 + i), vr);
+			vr = _mm256_fnmadd_ps(v5, _mm256_loadu_ps(u5 + i), vr);
+			vr = _mm256_fnmadd_ps(v6, _mm256_loadu_ps(u6 + i), vr);
+			vr = _mm256_fnmadd_ps(v7, _mm256_loadu_ps(u7 + i), vr);
 			_mm256_storeu_ps(res_out + i, vr);
 		}
 		for (; i < dim; i++)
 			res_out[i] -= ((float) top_i8[k + 0] * u0[i] + (float) top_i8[k + 1] * u1[i] +
-						   (float) top_i8[k + 2] * u2[i] + (float) top_i8[k + 3] * u3[i]) * scale_top;
+						   (float) top_i8[k + 2] * u2[i] + (float) top_i8[k + 3] * u3[i] +
+						   (float) top_i8[k + 4] * u4[i] + (float) top_i8[k + 5] * u5[i] +
+						   (float) top_i8[k + 6] * u6[i] + (float) top_i8[k + 7] * u7[i]) * scale_top;
 	}
 }
 
@@ -2287,9 +2328,6 @@ HnswSpectralPrepareEpochAvx2(const HnswDistFilterQuery *sq,
 	int			dim = (int) sq->dim;
 	int			nchunks = (int) sq->nchunks;
 	int			padded = nchunks << 7;
-	bool		res_1b = (dim <= 1024);
-	int			sub_dim = res_1b ? padded : (padded >> 1);
-	int			res_nchunks1 = (sub_dim + 255) >> 8;
 	float		q_work[HNSW_DIST_FILTER_MAX_DIM];
 	float		q_res[HNSW_DIST_FILTER_MAX_DIM];
 	float		q_rot[HNSW_DIST_FILTER_MAX_DIM];
@@ -2297,12 +2335,12 @@ HnswSpectralPrepareEpochAvx2(const HnswDistFilterQuery *sq,
 	float		q_res_norm2;
 
 	qp->valid = false;
-	qp->res_1b = res_1b;
-	qp->res_nchunks1 = (uint16) res_nchunks1;
+	qp->res_1b = false;
+	qp->res_nchunks1 = (uint16) nchunks;
 
 	if (ep == NULL || !ep->valid)
 	{
-		/* Epoch 0 (before warmup completes): r = 0, no mu, pure 1b/0.5b RaBitQ */
+		/* Epoch 0 (before warmup completes): r = 0, no mu, pure 2b RaBitQ */
 		qp->epoch = 0;
 		qp->r_active = false;
 		qp->q_uses_mu = false;
@@ -2312,7 +2350,7 @@ HnswSpectralPrepareEpochAvx2(const HnswDistFilterQuery *sq,
 		qp->q_res_norm2 = sq->norm2_q;
 		qp->q_res_ks2_norm2 = sq->ks2 * sq->norm2_q;
 		HnswDistFilterRotateVecAvx2(dim, sq->q_raw, q_rot, nchunks);
-		if (!HnswDistFilterQuantizeI8Avx2(q_rot, sub_dim, res_nchunks1 * 256,
+		if (!HnswDistFilterQuantizeI8Avx2(q_rot, padded, padded,
 										  qp->q_res_i8, &qp->q_scale_res, &qp->C_q))
 			return false;
 		qp->valid = true;
@@ -2390,7 +2428,7 @@ HnswSpectralPrepareEpochAvx2(const HnswDistFilterQuery *sq,
 	qp->q_res_ks2_norm2 = sq->ks2 * q_res_norm2;
 
 	HnswDistFilterRotateVecAvx2(dim, q_res, q_rot, nchunks);
-	if (!HnswDistFilterQuantizeI8Avx2(q_rot, sub_dim, res_nchunks1 * 256,
+	if (!HnswDistFilterQuantizeI8Avx2(q_rot, padded, padded,
 									  qp->q_res_i8, &qp->q_scale_res, &qp->C_q))
 		return false;
 
@@ -2405,10 +2443,7 @@ HnswSpectralPrepareQueryAvx2(HnswDistFilterQuery *sq, const float *q_src)
 	int			dim = (int) sq->dim;
 	int			nchunks = (dim + 127) >> 7;
 	int			padded = nchunks << 7;
-	bool		res_1b = (dim <= 1024);
-	int			sub_dim = res_1b ? padded : (padded >> 1);
-	int			res_nchunks1 = (sub_dim + 255) >> 8;
-	int			res_bytes = res_nchunks1 * 32;
+	int			res_bytes = nchunks * 32;
 	HnswSpectralRelState *rel;
 	const HnswSpectralEpochData *ep = NULL;
 	int			max_payload = HNSW_SPECTRAL_RANK + res_bytes;
@@ -2417,8 +2452,8 @@ HnswSpectralPrepareQueryAvx2(HnswDistFilterQuery *sq, const float *q_src)
 	memcpy(sq->q_raw, q_src, (Size) dim * sizeof(float));
 	sq->nchunks = (uint16) nchunks;
 	sq->nchunks1 = (uint16) ((nchunks + 1) >> 1);
-	sq->sub_dim = (uint16) sub_dim;
-	sq->res_nchunks1 = (uint16) res_nchunks1;
+	sq->sub_dim = (uint16) padded;
+	sq->res_nchunks1 = (uint16) nchunks;
 	sq->res_bytes = (uint16) res_bytes;
 	HnswDistFilterSetSlotGeometry(sq, slot_lines);
 
@@ -2457,8 +2492,6 @@ HnswSpectralEncodeSlotAvx2(const HnswDistFilterQuery *sq, const float *x_src,
 	int			dim = (int) sq->dim;
 	int			nchunks = (int) sq->nchunks;
 	int			padded = nchunks << 7;
-	int			sub_dim = (int) sq->sub_dim;
-	bool		res_1b = (dim <= 1024);
 	bool		r_active = false;
 	bool		uses_mu = false;
 	float		dot_x_mu = 0.0f;
@@ -2469,6 +2502,7 @@ HnswSpectralEncodeSlotAvx2(const HnswDistFilterQuery *sq, const float *x_src,
 	float		c_sub;
 	float		eff_c2;
 	uint32		ep_id = 0;
+	uint32		cslot = 0;
 	uint8	   *res_dst;
 	HnswDistFilterSlotHeader *hdr = &slot->hdr;
 
@@ -2483,8 +2517,6 @@ HnswSpectralEncodeSlotAvx2(const HnswDistFilterQuery *sq, const float *x_src,
 		if (idx < HNSW_SPECTRAL_MAX_EPOCHS && rel->epochs[idx].valid)
 			ep = &rel->epochs[idx];
 	}
-
-	uint32		cslot = 0;
 
 	if (ep != NULL && ep->valid)
 	{
@@ -2556,12 +2588,73 @@ HnswSpectralEncodeSlotAvx2(const HnswDistFilterQuery *sq, const float *x_src,
 		return false;
 
 	HnswDistFilterRotateVecAvx2(dim, x_res, x_rot, nchunks);
-	HnswDistFilterPack1BitAvx2(x_rot, sub_dim, (int) sq->res_bytes,
-							   res_dst, &raw_ip, &norm2_sub);
-	if (unlikely(raw_ip <= 1e-12f || norm2_sub <= 1e-20f))
+	{
+		float		sigma = sqrtf(norm2_res / (float) padded);
+		float		inv_delta = 1.0f / (sigma * 0.995f);
+		const __m256 vinvd = _mm256_set1_ps(inv_delta);
+		const __m256 vshift = _mm256_set1_ps(2.0f);
+		const __m256 vcenter = _mm256_set1_ps(1.5f);
+		const __m256 vzero = _mm256_setzero_ps();
+		const __m256 vmax = _mm256_set1_ps(3.0f);
+		const __m256i mask_03 = _mm256_set1_epi8(0x03);
+		const __m256i idx_perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+		__m256		vip = _mm256_setzero_ps();
+		__m256		vn2 = _mm256_setzero_ps();
+		float		tmpf[8];
+
+		for (int ch = 0; ch < nchunks; ch++)
+		{
+			const float *p = x_rot + (ch << 7);
+			__m256i		u[4];
+
+			for (int sub = 0; sub < 4; sub++)
+			{
+				const float *ps = p + (sub << 5);
+				__m256		f0 = _mm256_min_ps(_mm256_max_ps(_mm256_floor_ps(_mm256_fmadd_ps(_mm256_loadu_ps(ps + 0), vinvd, vshift)), vzero), vmax);
+				__m256		f1 = _mm256_min_ps(_mm256_max_ps(_mm256_floor_ps(_mm256_fmadd_ps(_mm256_loadu_ps(ps + 8), vinvd, vshift)), vzero), vmax);
+				__m256		f2 = _mm256_min_ps(_mm256_max_ps(_mm256_floor_ps(_mm256_fmadd_ps(_mm256_loadu_ps(ps + 16), vinvd, vshift)), vzero), vmax);
+				__m256		f3 = _mm256_min_ps(_mm256_max_ps(_mm256_floor_ps(_mm256_fmadd_ps(_mm256_loadu_ps(ps + 24), vinvd, vshift)), vzero), vmax);
+				__m256		h0 = _mm256_sub_ps(f0, vcenter);
+				__m256		h1 = _mm256_sub_ps(f1, vcenter);
+				__m256		h2 = _mm256_sub_ps(f2, vcenter);
+				__m256		h3 = _mm256_sub_ps(f3, vcenter);
+
+				vip = _mm256_fmadd_ps(_mm256_loadu_ps(ps + 0), h0, vip);
+				vip = _mm256_fmadd_ps(_mm256_loadu_ps(ps + 8), h1, vip);
+				vip = _mm256_fmadd_ps(_mm256_loadu_ps(ps + 16), h2, vip);
+				vip = _mm256_fmadd_ps(_mm256_loadu_ps(ps + 24), h3, vip);
+				vn2 = _mm256_fmadd_ps(h0, h0, vn2);
+				vn2 = _mm256_fmadd_ps(h1, h1, vn2);
+				vn2 = _mm256_fmadd_ps(h2, h2, vn2);
+				vn2 = _mm256_fmadd_ps(h3, h3, vn2);
+
+				u[sub] = _mm256_permutevar8x32_epi32(
+					_mm256_packus_epi16(
+						_mm256_packs_epi32(_mm256_cvttps_epi32(f0), _mm256_cvttps_epi32(f1)),
+						_mm256_packs_epi32(_mm256_cvttps_epi32(f2), _mm256_cvttps_epi32(f3))),
+					idx_perm);
+			}
+			{
+				__m256i		lp = _mm256_or_si256(
+					_mm256_or_si256(_mm256_and_si256(u[0], mask_03),
+									_mm256_slli_epi16(_mm256_and_si256(u[1], mask_03), 2)),
+					_mm256_or_si256(_mm256_slli_epi16(_mm256_and_si256(u[2], mask_03), 4),
+									_mm256_slli_epi16(_mm256_and_si256(u[3], mask_03), 6)));
+
+				_mm256_storeu_si256((__m256i *) (res_dst + (ch << 5)), lp);
+			}
+		}
+		_mm256_storeu_ps(tmpf, vip);
+		for (int k = 0; k < 8; k++)
+			raw_ip += tmpf[k];
+		_mm256_storeu_ps(tmpf, vn2);
+		for (int k = 0; k < 8; k++)
+			norm2_sub += tmpf[k];
+	}
+	if (unlikely(raw_ip <= 1e-12f || norm2_sub <= 1.0f))
 		return false;
 
-	c_sub = raw_ip / sqrtf(norm2_sub * (float) sub_dim);
+	c_sub = raw_ip / sqrtf(norm2_res * norm2_sub);
 	if (unlikely(c_sub <= 1e-6f || c_sub >= 0.999999f))
 		return false;
 
@@ -2572,24 +2665,12 @@ HnswSpectralEncodeSlotAvx2(const HnswDistFilterQuery *sq, const float *x_src,
 	hdr->sp.norm2_res = norm2_res;
 	hdr->sp.basis_epoch = (uint16) ep_id;
 	hdr->sp.flags = (uint8) ((r_active ? HNSW_SPECTRAL_FLAG_R_ACTIVE : 0U) |
-							 (uses_mu ? HNSW_SPECTRAL_FLAG_USES_MU : 0U) |
-							 (res_1b ? HNSW_SPECTRAL_FLAG_RES_1B : 0U));
+							 (uses_mu ? HNSW_SPECTRAL_FLAG_USES_MU : 0U));
 	hdr->sp.mode_tag = (uint8) HNSW_DF_MODE_SPECTRAL_SPLIT;
 
-	if (res_1b)
-	{
-		eff_c2 = c_sub * c_sub;
-		hdr->sp.scale_res = norm2_res / raw_ip;
-		hdr->sp.err_coef_res = norm2_res * (1.0f - eff_c2) / (eff_c2 * (float) (sub_dim - 1));
-	}
-	else
-	{
-		float		ratio = (float) padded / (float) sub_dim;
-
-		eff_c2 = (c_sub * c_sub) / ratio;
-		hdr->sp.scale_res = (norm2_sub / raw_ip) * ratio;
-		hdr->sp.err_coef_res = norm2_res * (1.0f - eff_c2) / (eff_c2 * (float) (sub_dim - 1));
-	}
+	eff_c2 = c_sub * c_sub;
+	hdr->sp.scale_res = norm2_res / raw_ip;
+	hdr->sp.err_coef_res = norm2_res * (1.0f - eff_c2) / (eff_c2 * (float) (padded - 1));
 	return true;
 }
 
@@ -2714,8 +2795,8 @@ HnswSpectralEvalCandAvx2(HnswDistFilterQuery *sq, int32 slot_idx,
 		res_ptr = slot->payload;
 
 	dot_res_1b = hnsw_dist_filter_cpu_vnni
-		? HnswDistFilterDot1BitPlaneVnni(qp->q_res_i8, res_ptr, (int) qp->res_nchunks1)
-		: HnswDistFilterDot1BitPlaneAvx2(qp->q_res_i8, res_ptr, (int) qp->res_nchunks1);
+		? HnswDistFilterDot2BitPlaneVnni(qp->q_res_i8, res_ptr, (int) sq->nchunks)
+		: HnswDistFilterDot2BitPlaneAvx2(qp->q_res_i8, res_ptr, (int) sq->nchunks);
 
 	pg_read_barrier();
 	s2 = pg_atomic_read_u64(&hdr->seq);
@@ -2723,7 +2804,7 @@ HnswSpectralEvalCandAvx2(HnswDistFilterQuery *sq, int32 slot_idx,
 	if (unlikely(s1 != s2 || (cur_gen & UINT64CONST(0xFFFF)) != 0 || cur_gen != blk_gen))
 		return 0;
 
-	res_est = qp->q_scale_res * (float) ((dot_res_1b << 1) - qp->C_q) * scale_res;
+	res_est = qp->q_scale_res * ((float) dot_res_1b - 1.5f * (float) qp->C_q) * scale_res;
 	top_est = ((flags & HNSW_SPECTRAL_FLAG_R_ACTIVE) != 0 && qp->r_active)
 		? (qp->q_scale_top * scale_top * (float) dot_top)
 		: 0.0f;
