@@ -33,6 +33,16 @@ static const struct config_enum_entry hnsw_iterative_scan_options[] = {
 	{NULL, 0, false}
 };
 
+static const struct config_enum_entry hnsw_dist_filter_mode_options[] = {
+	{"bitplane", HNSW_DF_MODE_BITPLANE, false},
+	{"rabitq", HNSW_DF_MODE_RABITQ_1B, false},
+	{"rabitq_ssd", HNSW_DF_MODE_RABITQ_SSD, false},
+	{"exrabitq_2b", HNSW_DF_MODE_EXRABITQ_2B, false},
+	{"exrabitq_4b", HNSW_DF_MODE_EXRABITQ_4B, false},
+	{"spectral_split", HNSW_DF_MODE_SPECTRAL_SPLIT, false},
+	{NULL, 0, false}
+};
+
 int			hnsw_ef_search;
 int			hnsw_iterative_scan;
 int			hnsw_max_scan_tuples;
@@ -116,14 +126,19 @@ HnswInit(void)
 							 &hnsw_enable_prefetch,
 							 true, PGC_USERSET, 0, NULL, NULL, NULL);
 
-	DefineCustomBoolVariable("hnsw.enable_dist_filter", "Enables 3-stage 4-bit RaBitQ distance filter cache for high-dimensional HNSW search",
+	DefineCustomBoolVariable("hnsw.enable_dist_filter", "Enables HNSW distance filter cache for high-dimensional HNSW search",
 							 NULL, &hnsw_enable_dist_filter,
 							 true, PGC_USERSET, 0, NULL, NULL, NULL);
 
+	DefineCustomEnumVariable("hnsw.dist_filter_mode", "Selects the distance filter coding scheme",
+							 NULL, &hnsw_dist_filter_mode,
+							 HNSW_DF_MODE_BITPLANE, hnsw_dist_filter_mode_options,
+							 PGC_USERSET, 0, NULL, NULL, NULL);
+
 	if (process_shared_preload_libraries_in_progress)
-		DefineCustomIntVariable("hnsw.dist_filter_cache_mb", "Shared memory budget in MB for HNSW distance filter cache (-1 = auto)",
+		DefineCustomIntVariable("hnsw.dist_filter_cache_mb", "Shared memory budget in MB for HNSW distance filter cache (-1 = ~20% of shared_buffers)",
 								NULL, &hnsw_dist_filter_cache_mb,
-								-1, -1, 1024, PGC_POSTMASTER, 0, NULL, NULL, NULL);
+								-1, -1, 65536, PGC_POSTMASTER, 0, NULL, NULL, NULL);
 
 	MarkGUCPrefixReserved("hnsw");
 }

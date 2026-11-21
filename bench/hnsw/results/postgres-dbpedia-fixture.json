@@ -1,0 +1,20 @@
+{
+    "count": 975000,
+    "max_id": 975000,
+    "min_id": 1,
+    "dataset": "dbpedia",
+    "shared_by": [
+        "pgvector",
+        "pgvectorfast"
+    ],
+    "heap_bytes": 59244544,
+    "hnsw_bytes": 7987208192,
+    "index_options": [
+        "m=16",
+        "ef_construction=64"
+    ],
+    "embedding_type": "vector(1536)",
+    "vector_version": "0.8.7",
+    "index_definition": "CREATE INDEX dbpedia_hnsw_idx ON public.dbpedia_vectors USING hnsw (embedding vector_cosine_ops) WITH (m='16', ef_construction='64')",
+    "table_with_toast_bytes": 8136818688
+}

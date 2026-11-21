@@ -90,6 +90,28 @@ HnswGetDistanceOptimisticPrefetchImpl(HnswSupport *support, const Vector *a_vec,
 		return false;
 
 	Assert(support->vectorDistance != HNSW_VECTOR_DISTANCE_NONE);
+	if (unlikely(support->isHalfvec))
+	{
+		const half *ax = ((const HalfVector *) a_vec)->x;
+		const half *bx = ((const HalfVector *) b_ptr)->x;
+		const half *pref_hx = (const half *) pref_bx;
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+		if (use_avx_fma || hnsw_dist_filter_cpu_ok)
+		{
+			if (support->vectorDistance == HNSW_VECTOR_DISTANCE_L2)
+				*distance_out = (double) HalfvecL2SquaredDistanceF16cInline(b_dim, ax, bx, pref_hx);
+			else
+				*distance_out = (double) -HalfvecInnerProductF16cInline(b_dim, ax, bx, pref_hx);
+			return true;
+		}
+#endif
+		if (support->vectorDistance == HNSW_VECTOR_DISTANCE_L2)
+			*distance_out = (double) HalfvecL2SquaredDistance(b_dim, (half *) ax, (half *) bx);
+		else
+			*distance_out = (double) -HalfvecInnerProduct(b_dim, (half *) ax, (half *) bx);
+		return true;
+	}
 #if !defined(VECTOR_NATIVE_AVX_FMA) && defined(USE_DISPATCH)
 	if (use_avx_fma)
 	{
@@ -537,6 +559,43 @@ HnswComputeX4DistancesAvxFma(HnswSupport *support, int dim, const float *ax,
 	float		d0, d1, d2, d3;
 	const bool	is_l2 = (support->vectorDistance == HNSW_VECTOR_DISTANCE_L2);
 
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+	if (unlikely(support->isHalfvec))
+	{
+		const half *hax = (const half *) ax;
+		const half *hb0 = ((const HalfVector *) cur_vecs[0])->x;
+		const half *hb1 = ((const HalfVector *) cur_vecs[1])->x;
+		const half *hb2 = ((const HalfVector *) cur_vecs[2])->x;
+		const half *hb3 = ((const HalfVector *) cur_vecs[3])->x;
+		const half *hnb0 = have_next ? ((const HalfVector *) next_vecs[0])->x : NULL;
+		const half *hnb1 = have_next ? ((const HalfVector *) next_vecs[1])->x : NULL;
+		const half *hnb2 = have_next ? ((const HalfVector *) next_vecs[2])->x : NULL;
+		const half *hnb3 = have_next ? ((const HalfVector *) next_vecs[3])->x : NULL;
+
+		if (is_l2)
+		{
+			HalfvecL2SquaredX4F16cInline(dim, hax, hb0, hb1, hb2, hb3,
+										 hnb0, hnb1, hnb2, hnb3, have_next,
+										 &d0, &d1, &d2, &d3);
+			dists_out[0] = d0;
+			dists_out[1] = d1;
+			dists_out[2] = d2;
+			dists_out[3] = d3;
+		}
+		else
+		{
+			HalfvecInnerProductX4F16cInline(dim, hax, hb0, hb1, hb2, hb3,
+											hnb0, hnb1, hnb2, hnb3, have_next,
+											&d0, &d1, &d2, &d3);
+			dists_out[0] = -d0;
+			dists_out[1] = -d1;
+			dists_out[2] = -d2;
+			dists_out[3] = -d3;
+		}
+		return;
+	}
+#endif
+
 	if (have_next)
 	{
 		if (is_l2)
@@ -595,6 +654,29 @@ HnswComputeX2DistancesAvxFma(HnswSupport *support, int dim, const float *ax,
 	float		d0, d1;
 	const bool	is_l2 = (support->vectorDistance == HNSW_VECTOR_DISTANCE_L2);
 
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+	if (unlikely(support->isHalfvec))
+	{
+		const half *hax = (const half *) ax;
+		const half *hb0 = ((const HalfVector *) cur_vecs[0])->x;
+		const half *hb1 = ((const HalfVector *) cur_vecs[1])->x;
+
+		if (is_l2)
+		{
+			HalfvecL2SquaredX2F16cInline(dim, hax, hb0, hb1, &d0, &d1);
+			dists_out[0] = d0;
+			dists_out[1] = d1;
+		}
+		else
+		{
+			HalfvecInnerProductX2F16cInline(dim, hax, hb0, hb1, &d0, &d1);
+			dists_out[0] = -d0;
+			dists_out[1] = -d1;
+		}
+		return;
+	}
+#endif
+
 	if (is_l2)
 	{
 		VectorL2SquaredX2AvxFmaInline(dim, ax, cur_vecs[0]->x, cur_vecs[1]->x, &d0, &d1);
@@ -636,7 +718,9 @@ HnswInitOptDistanceParams(HnswQuery *q, Relation index, HnswSupport *support,
 				queryVec = (const Vector *) DatumGetPointer(q->value);
 				if (likely(queryVec->dim > 0))
 				{
-					optVecSize = VECTOR_SIZE(queryVec->dim);
+					optVecSize = support->isHalfvec
+						? HALFVEC_SIZE(queryVec->dim)
+						: VECTOR_SIZE(queryVec->dim);
 					if (likely(optVecSize <= BLCKSZ - offsetof(HnswElementTupleData, data)))
 					{
 						canOptDistance = true;

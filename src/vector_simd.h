@@ -1,6 +1,7 @@
 #ifndef VECTOR_SIMD_H
 #define VECTOR_SIMD_H
 
+#include "halfutils.h"
 #include "halfvec.h"
 #include "vector.h"
 
@@ -512,6 +513,353 @@ VectorL2SquaredX4AvxFmaPrefetchInline(int dim, const float *ax,
 		} while (0));
 }
 #undef VECTOR_SIMD_X4_ATTR
+#endif
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+#define HALFVEC_TARGET_F16C_FMA __attribute__((target("avx,f16c,fma")))
+
+HALFVEC_TARGET_F16C_FMA static inline float
+HalfvecL2SquaredDistanceF16cInline(int dim, const half *ax, const half *bx, const half *pref_bx)
+{
+	int			i = 0;
+	float		distance;
+	__m256		sum0 = _mm256_setzero_ps();
+	__m256		sum1 = _mm256_setzero_ps();
+	__m256		sum2 = _mm256_setzero_ps();
+	__m256		sum3 = _mm256_setzero_ps();
+	__m128		hi;
+	__m128		lo;
+
+	for (; i + 32 <= dim; i += 32)
+	{
+		__m256		d0 = _mm256_sub_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (ax + i))),
+									   _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (bx + i))));
+		__m256		d1 = _mm256_sub_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (ax + i + 8))),
+									   _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (bx + i + 8))));
+		__m256		d2 = _mm256_sub_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (ax + i + 16))),
+									   _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (bx + i + 16))));
+		__m256		d3 = _mm256_sub_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (ax + i + 24))),
+									   _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (bx + i + 24))));
+
+		sum0 = _mm256_fmadd_ps(d0, d0, sum0);
+		sum1 = _mm256_fmadd_ps(d1, d1, sum1);
+		sum2 = _mm256_fmadd_ps(d2, d2, sum2);
+		sum3 = _mm256_fmadd_ps(d3, d3, sum3);
+		if (pref_bx != NULL)
+			__builtin_prefetch(pref_bx + i + 31, 0, 3);
+		else if ((i & 64) == 0 && i + 256 < dim)
+			__builtin_prefetch(bx + i + 256, 0, 2);
+	}
+	for (; i + 8 <= dim; i += 8)
+	{
+		__m256		d = _mm256_sub_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (ax + i))),
+									  _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (bx + i))));
+
+		sum0 = _mm256_fmadd_ps(d, d, sum0);
+	}
+	sum0 = _mm256_add_ps(_mm256_add_ps(sum0, sum1), _mm256_add_ps(sum2, sum3));
+	hi = _mm256_extractf128_ps(sum0, 1);
+	lo = _mm256_castps256_ps128(sum0);
+	lo = _mm_add_ps(lo, hi);
+	hi = _mm_movehl_ps(lo, lo);
+	lo = _mm_add_ps(lo, hi);
+	lo = _mm_add_ss(lo, _mm_shuffle_ps(lo, lo, 0x55));
+	distance = _mm_cvtss_f32(lo);
+	for (; i < dim; i++)
+	{
+		float		diff = HalfToFloat4(ax[i]) - HalfToFloat4(bx[i]);
+
+		distance += diff * diff;
+	}
+	return distance;
+}
+
+HALFVEC_TARGET_F16C_FMA static inline float
+HalfvecInnerProductF16cInline(int dim, const half *ax, const half *bx, const half *pref_bx)
+{
+	int			i = 0;
+	float		distance;
+	__m256		sum0 = _mm256_setzero_ps();
+	__m256		sum1 = _mm256_setzero_ps();
+	__m256		sum2 = _mm256_setzero_ps();
+	__m256		sum3 = _mm256_setzero_ps();
+	__m128		hi;
+	__m128		lo;
+
+	for (; i + 32 <= dim; i += 32)
+	{
+		sum0 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (ax + i))),
+							   _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (bx + i))), sum0);
+		sum1 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (ax + i + 8))),
+							   _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (bx + i + 8))), sum1);
+		sum2 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (ax + i + 16))),
+							   _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (bx + i + 16))), sum2);
+		sum3 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (ax + i + 24))),
+							   _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (bx + i + 24))), sum3);
+		if (pref_bx != NULL)
+			__builtin_prefetch(pref_bx + i + 31, 0, 3);
+		else if ((i & 64) == 0 && i + 256 < dim)
+			__builtin_prefetch(bx + i + 256, 0, 2);
+	}
+	for (; i + 8 <= dim; i += 8)
+		sum0 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (ax + i))),
+							   _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (bx + i))), sum0);
+	sum0 = _mm256_add_ps(_mm256_add_ps(sum0, sum1), _mm256_add_ps(sum2, sum3));
+	hi = _mm256_extractf128_ps(sum0, 1);
+	lo = _mm256_castps256_ps128(sum0);
+	lo = _mm_add_ps(lo, hi);
+	hi = _mm_movehl_ps(lo, lo);
+	lo = _mm_add_ps(lo, hi);
+	lo = _mm_add_ss(lo, _mm_shuffle_ps(lo, lo, 0x55));
+	distance = _mm_cvtss_f32(lo);
+	for (; i < dim; i++)
+		distance += HalfToFloat4(ax[i]) * HalfToFloat4(bx[i]);
+	return distance;
+}
+
+HALFVEC_TARGET_F16C_FMA static inline void
+HalfvecInnerProductX2F16cInline(int dim, const half *ax,
+								const half *b0, const half *b1,
+								float *d0_out, float *d1_out)
+{
+	int			i = 0;
+	float		r0, r1;
+	__m256		s00 = _mm256_setzero_ps(), s01 = _mm256_setzero_ps();
+	__m256		s10 = _mm256_setzero_ps(), s11 = _mm256_setzero_ps();
+	__m256		_sum0, _sum1, _h01;
+	__m128		_s4;
+	float		_tmp2[4];
+
+	for (; i + 16 <= dim; i += 16)
+	{
+		__m256		a0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (ax + i)));
+		__m256		a1 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (ax + i + 8)));
+
+		s00 = _mm256_fmadd_ps(a0, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (b0 + i))), s00);
+		s01 = _mm256_fmadd_ps(a1, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (b0 + i + 8))), s01);
+		s10 = _mm256_fmadd_ps(a0, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (b1 + i))), s10);
+		s11 = _mm256_fmadd_ps(a1, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (b1 + i + 8))), s11);
+		if ((i & 96) == 0 && i + 256 < dim)
+		{
+			__builtin_prefetch(b0 + i + 256, 0, 2);
+			__builtin_prefetch(b1 + i + 256, 0, 2);
+		}
+	}
+	_sum0 = _mm256_add_ps(s00, s01);
+	_sum1 = _mm256_add_ps(s10, s11);
+	_h01 = _mm256_hadd_ps(_sum0, _sum1);
+	_h01 = _mm256_hadd_ps(_h01, _h01);
+	_s4 = _mm_add_ps(_mm256_castps256_ps128(_h01), _mm256_extractf128_ps(_h01, 1));
+	_mm_storeu_ps(_tmp2, _s4);
+	r0 = _tmp2[0];
+	r1 = _tmp2[1];
+	for (; i < dim; i++)
+	{
+		float		av = HalfToFloat4(ax[i]);
+
+		r0 += av * HalfToFloat4(b0[i]);
+		r1 += av * HalfToFloat4(b1[i]);
+	}
+	*d0_out = r0;
+	*d1_out = r1;
+}
+
+HALFVEC_TARGET_F16C_FMA static inline void
+HalfvecL2SquaredX2F16cInline(int dim, const half *ax,
+							 const half *b0, const half *b1,
+							 float *d0_out, float *d1_out)
+{
+	int			i = 0;
+	float		r0, r1;
+	__m256		s00 = _mm256_setzero_ps(), s01 = _mm256_setzero_ps();
+	__m256		s10 = _mm256_setzero_ps(), s11 = _mm256_setzero_ps();
+	__m256		_sum0, _sum1, _h01;
+	__m128		_s4;
+	float		_tmp2[4];
+
+	for (; i + 16 <= dim; i += 16)
+	{
+		__m256		a0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (ax + i)));
+		__m256		a1 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (ax + i + 8)));
+		__m256		t0 = _mm256_sub_ps(a0, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (b0 + i))));
+		__m256		t1 = _mm256_sub_ps(a1, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (b0 + i + 8))));
+
+		s00 = _mm256_fmadd_ps(t0, t0, s00);
+		s01 = _mm256_fmadd_ps(t1, t1, s01);
+		t0 = _mm256_sub_ps(a0, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (b1 + i))));
+		t1 = _mm256_sub_ps(a1, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (b1 + i + 8))));
+		s10 = _mm256_fmadd_ps(t0, t0, s10);
+		s11 = _mm256_fmadd_ps(t1, t1, s11);
+		if ((i & 96) == 0 && i + 256 < dim)
+		{
+			__builtin_prefetch(b0 + i + 256, 0, 2);
+			__builtin_prefetch(b1 + i + 256, 0, 2);
+		}
+	}
+	_sum0 = _mm256_add_ps(s00, s01);
+	_sum1 = _mm256_add_ps(s10, s11);
+	_h01 = _mm256_hadd_ps(_sum0, _sum1);
+	_h01 = _mm256_hadd_ps(_h01, _h01);
+	_s4 = _mm_add_ps(_mm256_castps256_ps128(_h01), _mm256_extractf128_ps(_h01, 1));
+	_mm_storeu_ps(_tmp2, _s4);
+	r0 = _tmp2[0];
+	r1 = _tmp2[1];
+	for (; i < dim; i++)
+	{
+		float		av = HalfToFloat4(ax[i]);
+		float		d0 = av - HalfToFloat4(b0[i]);
+		float		d1 = av - HalfToFloat4(b1[i]);
+
+		r0 += d0 * d0;
+		r1 += d1 * d1;
+	}
+	*d0_out = r0;
+	*d1_out = r1;
+}
+
+HALFVEC_TARGET_F16C_FMA static inline void
+HalfvecInnerProductX4F16cInline(int dim, const half *ax,
+								const half *b0, const half *b1,
+								const half *b2, const half *b3,
+								const half *nb0, const half *nb1,
+								const half *nb2, const half *nb3,
+								bool have_next,
+								float *d0_out, float *d1_out,
+								float *d2_out, float *d3_out)
+{
+	int			i = 0;
+	float		r0, r1, r2, r3;
+	__m256		s00 = _mm256_setzero_ps(), s01 = _mm256_setzero_ps();
+	__m256		s10 = _mm256_setzero_ps(), s11 = _mm256_setzero_ps();
+	__m256		s20 = _mm256_setzero_ps(), s21 = _mm256_setzero_ps();
+	__m256		s30 = _mm256_setzero_ps(), s31 = _mm256_setzero_ps();
+
+	for (; i + 16 <= dim; i += 16)
+	{
+		__m256		a0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (ax + i)));
+		__m256		a1 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (ax + i + 8)));
+
+		s00 = _mm256_fmadd_ps(a0, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (b0 + i))), s00);
+		s01 = _mm256_fmadd_ps(a1, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (b0 + i + 8))), s01);
+		s10 = _mm256_fmadd_ps(a0, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (b1 + i))), s10);
+		s11 = _mm256_fmadd_ps(a1, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (b1 + i + 8))), s11);
+		s20 = _mm256_fmadd_ps(a0, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (b2 + i))), s20);
+		s21 = _mm256_fmadd_ps(a1, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (b2 + i + 8))), s21);
+		s30 = _mm256_fmadd_ps(a0, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (b3 + i))), s30);
+		s31 = _mm256_fmadd_ps(a1, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (b3 + i + 8))), s31);
+		if ((i & 96) == 0)
+		{
+			if (have_next)
+			{
+				__builtin_prefetch(nb0 + i, 0, 2);
+				__builtin_prefetch(nb1 + i, 0, 2);
+				__builtin_prefetch(nb2 + i, 0, 2);
+				__builtin_prefetch(nb3 + i, 0, 2);
+			}
+			else if (i + 256 < dim)
+			{
+				__builtin_prefetch(b0 + i + 256, 0, 2);
+				__builtin_prefetch(b1 + i + 256, 0, 2);
+				__builtin_prefetch(b2 + i + 256, 0, 2);
+				__builtin_prefetch(b3 + i + 256, 0, 2);
+			}
+		}
+	}
+	VECTOR_REDUCE4_FMA_SUMS(_mm256_add_ps(s00, s01), _mm256_add_ps(s10, s11),
+							_mm256_add_ps(s20, s21), _mm256_add_ps(s30, s31),
+							&r0, &r1, &r2, &r3);
+	for (; i < dim; i++)
+	{
+		float		av = HalfToFloat4(ax[i]);
+
+		r0 += av * HalfToFloat4(b0[i]);
+		r1 += av * HalfToFloat4(b1[i]);
+		r2 += av * HalfToFloat4(b2[i]);
+		r3 += av * HalfToFloat4(b3[i]);
+	}
+	*d0_out = r0;
+	*d1_out = r1;
+	*d2_out = r2;
+	*d3_out = r3;
+}
+
+HALFVEC_TARGET_F16C_FMA static inline void
+HalfvecL2SquaredX4F16cInline(int dim, const half *ax,
+							 const half *b0, const half *b1,
+							 const half *b2, const half *b3,
+							 const half *nb0, const half *nb1,
+							 const half *nb2, const half *nb3,
+							 bool have_next,
+							 float *d0_out, float *d1_out,
+							 float *d2_out, float *d3_out)
+{
+	int			i = 0;
+	float		r0, r1, r2, r3;
+	__m256		s00 = _mm256_setzero_ps(), s01 = _mm256_setzero_ps();
+	__m256		s10 = _mm256_setzero_ps(), s11 = _mm256_setzero_ps();
+	__m256		s20 = _mm256_setzero_ps(), s21 = _mm256_setzero_ps();
+	__m256		s30 = _mm256_setzero_ps(), s31 = _mm256_setzero_ps();
+
+	for (; i + 16 <= dim; i += 16)
+	{
+		__m256		a0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (ax + i)));
+		__m256		a1 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (ax + i + 8)));
+		__m256		t0 = _mm256_sub_ps(a0, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (b0 + i))));
+		__m256		t1 = _mm256_sub_ps(a1, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (b0 + i + 8))));
+
+		s00 = _mm256_fmadd_ps(t0, t0, s00);
+		s01 = _mm256_fmadd_ps(t1, t1, s01);
+		t0 = _mm256_sub_ps(a0, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (b1 + i))));
+		t1 = _mm256_sub_ps(a1, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (b1 + i + 8))));
+		s10 = _mm256_fmadd_ps(t0, t0, s10);
+		s11 = _mm256_fmadd_ps(t1, t1, s11);
+		t0 = _mm256_sub_ps(a0, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (b2 + i))));
+		t1 = _mm256_sub_ps(a1, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (b2 + i + 8))));
+		s20 = _mm256_fmadd_ps(t0, t0, s20);
+		s21 = _mm256_fmadd_ps(t1, t1, s21);
+		t0 = _mm256_sub_ps(a0, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (b3 + i))));
+		t1 = _mm256_sub_ps(a1, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (b3 + i + 8))));
+		s30 = _mm256_fmadd_ps(t0, t0, s30);
+		s31 = _mm256_fmadd_ps(t1, t1, s31);
+		if ((i & 96) == 0)
+		{
+			if (have_next)
+			{
+				__builtin_prefetch(nb0 + i, 0, 2);
+				__builtin_prefetch(nb1 + i, 0, 2);
+				__builtin_prefetch(nb2 + i, 0, 2);
+				__builtin_prefetch(nb3 + i, 0, 2);
+			}
+			else if (i + 256 < dim)
+			{
+				__builtin_prefetch(b0 + i + 256, 0, 2);
+				__builtin_prefetch(b1 + i + 256, 0, 2);
+				__builtin_prefetch(b2 + i + 256, 0, 2);
+				__builtin_prefetch(b3 + i + 256, 0, 2);
+			}
+		}
+	}
+	VECTOR_REDUCE4_FMA_SUMS(_mm256_add_ps(s00, s01), _mm256_add_ps(s10, s11),
+							_mm256_add_ps(s20, s21), _mm256_add_ps(s30, s31),
+							&r0, &r1, &r2, &r3);
+	for (; i < dim; i++)
+	{
+		float		av = HalfToFloat4(ax[i]);
+		float		d0 = av - HalfToFloat4(b0[i]);
+		float		d1 = av - HalfToFloat4(b1[i]);
+		float		d2 = av - HalfToFloat4(b2[i]);
+		float		d3 = av - HalfToFloat4(b3[i]);
+
+		r0 += d0 * d0;
+		r1 += d1 * d1;
+		r2 += d2 * d2;
+		r3 += d3 * d3;
+	}
+	*d0_out = r0;
+	*d1_out = r1;
+	*d2_out = r2;
+	*d3_out = r3;
+}
 #endif
 
 static inline float

@@ -18,6 +18,8 @@
 
 extern Datum vector_l2_squared_distance(PG_FUNCTION_ARGS);
 extern Datum vector_negative_inner_product(PG_FUNCTION_ARGS);
+extern Datum halfvec_l2_squared_distance(PG_FUNCTION_ARGS);
+extern Datum halfvec_negative_inner_product(PG_FUNCTION_ARGS);
 
 #if PG_VERSION_NUM < 170000
 static inline uint64
@@ -148,10 +150,17 @@ HnswOptionalProcInfo(Relation index, uint16 procnum)
 void
 HnswInitSupport(HnswSupport * support, Relation index)
 {
+	PGFunction	fn;
+
 	support->procinfo = index_getprocinfo(index, 1, HNSW_DISTANCE_PROC);
-	support->vectorDistance = support->procinfo->fn_addr == vector_l2_squared_distance
+	fn = support->procinfo->fn_addr;
+	support->isHalfvec = (fn == halfvec_l2_squared_distance ||
+						  fn == halfvec_negative_inner_product);
+	support->vectorDistance = (fn == vector_l2_squared_distance ||
+							   fn == halfvec_l2_squared_distance)
 		? HNSW_VECTOR_DISTANCE_L2
-		: (support->procinfo->fn_addr == vector_negative_inner_product
+		: ((fn == vector_negative_inner_product ||
+			fn == halfvec_negative_inner_product)
 		   ? HNSW_VECTOR_DISTANCE_INNER_PRODUCT : HNSW_VECTOR_DISTANCE_NONE);
 	support->collation = index->rd_indcollation[0];
 	support->normprocinfo = HnswOptionalProcInfo(index, HNSW_NORM_PROC);
@@ -747,7 +756,7 @@ HnswLoadElementImpl(BlockNumber blkno, OffsetNumber offno, double *distance, Hns
 		{
 			if (unlikely(a_vec->dim <= 0))
 				goto optimistic_element_failed;
-			vec_size = VECTOR_SIZE(a_vec->dim);
+			vec_size = support->isHalfvec ? HALFVEC_SIZE(a_vec->dim) : VECTOR_SIZE(a_vec->dim);
 			if (unlikely(vec_size > BLCKSZ - offsetof(HnswElementTupleData, data)))
 				goto optimistic_element_failed;
 		}

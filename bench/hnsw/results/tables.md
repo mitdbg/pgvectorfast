@@ -10,6 +10,10 @@
 | DEEP10M | pgvectorfast | 39 | 0.8656 | 4,913.3 | 0.204 | 0.245 |
 | DEEP10M | Chroma | 59 | 0.8664 | 862.9 | 1.159 | 1.282 |
 | DEEP10M | Qdrant | 34 | 0.8673 | 1,659.1 | 0.603 | 0.668 |
+| DBpedia | pgvector | 76 | 0.9461 | 439.0 | 2.278 | 3.161 |
+| DBpedia | pgvectorfast | 76 | 0.9461 | 1,093.8 | 0.914 | 1.222 |
+| DBpedia | Chroma | 119 | 0.9469 | 422.6 | 2.366 | 2.835 |
+| DBpedia | Qdrant | 52 | 0.9477 | 811.8 | 1.232 | 1.469 |
 
 ## oom
 
@@ -23,3 +27,7 @@
 | DEEP10M | pgvectorfast | 39 | 0.8753 | 61.4 | 16.294 | 19.903 |
 | DEEP10M | Chroma | 59 | — | OOM at 2 GiB | — | — |
 | DEEP10M | Qdrant | 34 | 0.8779 | 17.9 | 55.917 | 74.860 |
+| DBpedia | pgvector | 76 | 0.9458 | 8.3 | 120.473 | 184.135 |
+| DBpedia | pgvectorfast | 76 | 0.9458 | 41.2 | 24.248 | 31.010 |
+| DBpedia | Chroma | 119 | 0.9442 | 6.0 | 166.471 | 248.142 |
+| DBpedia | Qdrant | 52 | 0.9449 | 9.8 | 102.190 | 144.101 |

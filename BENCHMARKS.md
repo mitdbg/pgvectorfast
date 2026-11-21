@@ -1,32 +1,36 @@
 # Detailed Benchmark Results
 
-The unfiltered HNSW comparison uses pgvectorfast 0.2.1, upstream pgvector 0.8.7,
-Chroma 1.5.9, and Qdrant 1.20.1 on the same SIFT10M (128D) and DEEP10M (96D)
-vectors.
+The unfiltered HNSW comparison covers SIFT10M (10M vectors, 128D), DEEP10M
+(10M vectors, 96D), and DBpedia (975,000 vectors, 1,536D). The DBpedia results
+use pgvectorfast 0.2.2. The SIFT10M and DEEP10M results use pgvectorfast 0.2.1.
+All three compare upstream pgvector 0.8.7, Chroma 1.5.9, and Qdrant 1.20.1.
 
-The README figures use the latest Chroma rerun: 855.1 / 856.7 QPS at 16 GiB RAM
-and 14.2 / 13.6 QPS at 2 GiB RAM with 16 GiB of NVMe swap (SIFT10M / DEEP10M).
-The other systems' plotted measurements used no swap. 
+The README figures use Chroma's 16 GiB in-memory results and 2 GiB runs with
+16 GiB of NVMe-backed swap. The other engines use the same RAM caps without swap.
+
 ## HNSW setup
 
 - Hardware: Intel Core i9-13900K, 62 GiB host RAM, Samsung 980 PRO NVMe.
 - Each service has one pinned server CPU, one client on a separate CPU, and
   one outstanding query. Both PostgreSQL variants use PostgreSQL 18.7.
-- Indexes use float32 vectors, L2 distance, `M=16`, and `ef_construction=64`,
-  without quantization. The PostgreSQL variants share an identical heap/index
+- Indexes use float32 vectors, `M=16`, and `ef_construction=64`, without
+  quantization. SIFT10M and DEEP10M use L2 distance, and DBpedia uses cosine
+  distance. The PostgreSQL variants share an identical heap/index
   snapshot. Chroma and Qdrant build their own HNSW graphs from the same vectors.
 - Total service memory, including file cache, is limited to **16 GiB** in memory
-  and **2 GiB** for the larger-than-memory runs, with swap disabled. PostgreSQL
-  uses 14 GiB and 1536 MiB of shared buffers, respectively, plus `io_uring` and
-  direct data I/O. Files from the preceding service are evicted from its cache
-  before starting the next cgroup.
-- A fixed random permutation (NumPy seed `20261115`) splits each dataset's
-  10,000 queries: 4,000 for calibration, 6,000 disjoint queries for in-memory
-  timings, and the first 1,000 of those for larger-than-memory timings. The
-  first 2,000 calibration queries warm each engine. Every engine uses the same
-  order and split. The smallest `ef_search` reaching calibration Recall@10 of
-  at least 0.9336 for SIFT10M or 0.8712 for DEEP10M is selected. The tables
-  report actual timed-query recall.
+  and **2 GiB** for the larger-than-memory runs. Chroma uses up to 16 GiB of
+  NVMe-backed swap in its larger-than-memory results. PostgreSQL uses 14 GiB
+  and 1536 MiB of shared buffers, respectively, plus `io_uring` and direct data
+  I/O. Files from the preceding service are evicted from its cache before
+  starting the next cgroup.
+- A fixed random permutation (NumPy seed `20261115`) sets the query order for
+  each dataset. SIFT10M and DEEP10M use 4,000 calibration queries and 6,000
+  in-memory timing queries. DBpedia uses 2,000 calibration queries and 3,000
+  in-memory timing queries. The first 1,000 of the in-memory timing queries are
+  used under the 2 GiB cap. Each service warms up with the first half of the
+  calibration queries. The smallest `ef_search` that reaches the dataset's
+  calibration target is selected. The targets are 0.9336 for SIFT10M, 0.8712
+  for DEEP10M, and 0.95 for DBpedia. The tables report actual timed-query recall.
 - Results are medians of three repeats; chart error bars show their full range.
   Latency includes the native client API
   call: prepared binary psycopg queries for PostgreSQL, gRPC for Qdrant, and
@@ -42,8 +46,10 @@ image identities, and environment details.
 
 ## HNSW summary
 
-- At 16 GiB per service, pgvectorfast delivers **5.32x** the throughput of upstream pgvector on SIFT10M and **5.88x** on DEEP10M.
-- At 2 GiB per service, pgvectorfast delivers **5.70x** the throughput of upstream pgvector on SIFT10M and **5.91x** on DEEP10M.
+- At 16 GiB RAM, pgvectorfast delivers **5.32×** the throughput of upstream
+  pgvector on SIFT10M, **5.88×** on DEEP10M, and **2.49×** on DBpedia.
+- At 2 GiB RAM, pgvectorfast delivers **5.70×** the throughput of upstream
+  pgvector on SIFT10M, **5.91×** on DEEP10M, and **4.97×** on DBpedia.
 
 ## Search calibration
 
@@ -57,56 +63,55 @@ image identities, and environment details.
 | DEEP10M | pgvectorfast | 39 | 0.87315 |
 | DEEP10M | Chroma | 59 | 0.87275 |
 | DEEP10M | Qdrant | 34 | 0.87262 |
+| DBpedia | pgvector | 76 | 0.95010 |
+| DBpedia | pgvectorfast | 76 | 0.95010 |
+| DBpedia | Chroma | 119 | 0.95070 |
+| DBpedia | Qdrant | 52 | 0.95050 |
 
-## In-Memory HNSW (16 GiB per Service)
+## In-Memory HNSW (16 GiB RAM)
 
 | Dataset | System | ef_search | Recall@10 | QPS | Mean (ms) | P95 (ms) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | SIFT10M | pgvector | 40 | 0.9334 | 927.0 | 1.079 | 1.460 |
 | SIFT10M | pgvectorfast | 40 | 0.9334 | 4,933.1 | 0.203 | 0.250 |
-| SIFT10M | Chroma | 61 | 0.9335 | 847.4 | 1.180 | 1.296 |
+| SIFT10M | Chroma | 61 | 0.9335 | 855.1 | 1.169 | 1.288 |
 | SIFT10M | Qdrant | 35 | 0.9335 | 1,668.5 | 0.599 | 0.675 |
 | DEEP10M | pgvector | 39 | 0.8655 | 836.1 | 1.196 | 1.550 |
 | DEEP10M | pgvectorfast | 39 | 0.8656 | 4,913.3 | 0.204 | 0.245 |
-| DEEP10M | Chroma | 59 | 0.8664 | 862.9 | 1.159 | 1.282 |
+| DEEP10M | Chroma | 59 | 0.8664 | 856.7 | 1.167 | 1.283 |
 | DEEP10M | Qdrant | 34 | 0.8673 | 1,659.1 | 0.603 | 0.668 |
+| DBpedia | pgvector | 76 | 0.9461 | 439.0 | 2.278 | 3.161 |
+| DBpedia | pgvectorfast | 76 | 0.9461 | 1,093.8 | 0.914 | 1.222 |
+| DBpedia | Chroma | 119 | 0.9469 | 422.6 | 2.366 | 2.835 |
+| DBpedia | Qdrant | 52 | 0.9477 | 811.8 | 1.232 | 1.469 |
 
-## Larger-Than-Memory HNSW (2 GiB per Service)
+## Larger-Than-Memory HNSW (2 GiB RAM)
 
 | Dataset | System | ef_search | Recall@10 | QPS | Mean (ms) | P95 (ms) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | SIFT10M | pgvector | 40 | 0.9356 | 11.4 | 87.668 | 129.250 |
 | SIFT10M | pgvectorfast | 40 | 0.9355 | 65.0 | 15.393 | 19.753 |
-| SIFT10M | Chroma | 61 | — | OOM at 2 GiB | — | — |
+| SIFT10M | Chroma | 61 | 0.9339 | 14.2 | 70.431 | 108.953 |
 | SIFT10M | Qdrant | 35 | 0.9372 | 21.2 | 47.240 | 74.524 |
 | DEEP10M | pgvector | 39 | 0.8753 | 10.4 | 96.219 | 127.511 |
 | DEEP10M | pgvectorfast | 39 | 0.8753 | 61.4 | 16.294 | 19.903 |
-| DEEP10M | Chroma | 59 | — | OOM at 2 GiB | — | — |
+| DEEP10M | Chroma | 59 | 0.8749 | 13.6 | 73.312 | 95.622 |
 | DEEP10M | Qdrant | 34 | 0.8779 | 17.9 | 55.917 | 74.860 |
-
-With OS swap disabled, Chroma's process was OOM-killed while loading the 10M-vector HNSW index under the 2 GiB limit on SIFT10M and DEEP10M. Throughput and recall are unavailable for those runs.
+| DBpedia | pgvector | 76 | 0.9458 | 8.3 | 120.473 | 184.135 |
+| DBpedia | pgvectorfast | 76 | 0.9458 | 41.2 | 24.248 | 31.010 |
+| DBpedia | Chroma | 119 | 0.9442 | 6.0 | 166.471 | 248.142 |
+| DBpedia | Qdrant | 52 | 0.9449 | 9.8 | 102.190 | 144.101 |
 
 ## Chroma with OS Paging
 
-Chroma 1.5.9 was rerun on the same persisted 10M-vector indexes with a **2 GiB
-RAM limit and 16 GiB of NVMe-backed swap**. The indexes loaded under the 2 GiB
-limit. Search settings: `ef_search=61` for SIFT10M and `59` for DEEP10M.
-Each paging run used the same 2,000 warm-up queries and 1,000 held-out timing
-queries as the original larger-than-memory runs, with three repeats. The 16 GiB
-in-memory references were also repeated with 6,000 timing queries per repeat.
+The 2 GiB Chroma runs used a 16 GiB NVMe-backed swap allowance. The table shows
+swap in use after the third repeat and physical reads across all timed repeats.
 
-| Dataset | RAM cap | Swap allowance | ef_search | Recall@10 | QPS | Mean / P95 (ms) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| SIFT10M | 16 GiB | 0 GiB | 61 | 0.9335 | 855.1 | 1.169 / 1.288 |
-| SIFT10M | 2 GiB | 16 GiB | 61 | 0.9339 | 14.2 | 70.431 / 108.953 |
-| DEEP10M | 16 GiB | 0 GiB | 59 | 0.8664 | 856.7 | 1.167 / 1.283 |
-| DEEP10M | 2 GiB | 16 GiB | 59 | 0.8749 | 13.6 | 73.312 / 95.622 |
-
-These runs permit OS swap; the four-system comparison above disables it. The
-paging cases ended with 7.22 GiB of swap in use for SIFT10M and 6.00 GiB for
-DEEP10M. Timed queries performed 10.15 GiB and 10.45 GiB of physical reads,
-respectively, and both runs completed without OOM events. The temporary swap
-area was removed afterward, with the original swap configuration preserved.
+| Dataset | Swap in use (GiB) | Timed physical reads (GiB) |
+| --- | ---: | ---: |
+| SIFT10M | 7.22 | 10.15 |
+| DEEP10M | 6.00 | 10.45 |
+| DBpedia | 4.59 | 46.64 |
 
 [Raw paging results and environment](bench/hnsw/results/chroma-paging) include
 actual cgroup limits, swap usage, page-fault counts, I/O counters, and all three

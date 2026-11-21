@@ -318,6 +318,7 @@ typedef struct HnswSupport
 	Oid			collation;
 	CalicoReadHandle read_handle;
 	HnswVectorDistance vectorDistance;
+	bool		isHalfvec;
 }			HnswSupport;
 
 typedef struct HnswQuery

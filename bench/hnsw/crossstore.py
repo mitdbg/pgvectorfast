@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Recall-calibrated, single-client HNSW comparison on the existing 10M datasets.
+"""Recall-calibrated, single-client HNSW comparison on SIFT, DEEP, and DBpedia.
 
 Builds may use several cores; queries use one fixed server core and one client
 core. Docker limits include anonymous memory AND file cache. Swap is disabled
@@ -22,12 +22,11 @@ import time
 import h5py
 import numpy as np
 
+from hnsw_data import DATASETS, QUERY_SEED
+
 IMAGES = {"chroma": "chromadb/chroma:1.5.9", "qdrant": "qdrant/qdrant:v1.20.1",
           "pgvector": "pgvector-upstream-bench:0.8.7",
           "pgvectorfast": "pgvectorfast-021-test:trixie"}
-TARGETS = {"sift10m": 0.9336, "deep10m": 0.8712}
-QUERY_SEED = 20261115
-CALIBRATION_QUERIES = 4000
 
 
 def shell(*cmd, check=True):
@@ -47,7 +46,7 @@ def inputs(root, dataset):
         with h5py.File(root / 'SIFT10M/SIFT10Mfeatures.mat') as f:
             q = np.asarray(f['fea'][10_000_000:10_010_000], dtype=np.float32)
         gt = np.load(root / 'SIFT10M/ground_truth_indices.npy')[:, :10]
-    else:
+    elif dataset == 'deep10m':
         p = root / 'deep10m_data/query.public.10K.fbin'
         with p.open('rb') as f:
             n, d = struct.unpack('<II', f.read(8))
@@ -56,6 +55,15 @@ def inputs(root, dataset):
         with p.open('rb') as f:
             n, d = struct.unpack('<II', f.read(8))
             gt = np.fromfile(f, dtype='<i4').reshape(n, d)[:, :10]
+    else:
+        sub = 'dbpedia_3072_1M_data' if dataset == 'dbpedia3072' else 'dbpedia_openai_1M_data'
+        with (root / f'{sub}/tests.jsonl').open() as f:
+            records = [json.loads(line) for line in f]
+        q = np.asarray([record['query'] for record in records], dtype=np.float32)
+        gt = np.asarray([record['closest_ids'] for record in records], dtype=np.int64)
+        assert q.shape == (DATASETS[dataset].queries, DATASETS[dataset].dimensions)
+        assert gt.shape == (len(q), 10)
+        assert np.all((gt >= 0) & (gt < DATASETS[dataset].count))
     return q, gt
 
 
@@ -64,7 +72,7 @@ def batches(root, dataset, count, size, start=0):
         with h5py.File(root / 'SIFT10M/SIFT10Mfeatures.mat') as f:
             for i in range(start, count, size):
                 yield i, np.asarray(f['fea'][i:min(i + size, count)], dtype=np.float32)
-    else:
+    elif dataset == 'deep10m':
         p = root / 'deep10m_data/base.10M.fbin'
         with p.open('rb') as f:
             n, d = struct.unpack('<II', f.read(8))
@@ -72,6 +80,14 @@ def batches(root, dataset, count, size, start=0):
         a = np.memmap(p, dtype='<f4', mode='r', offset=8, shape=(n, d))
         for i in range(start, count, size):
             yield i, np.asarray(a[i:min(i + size, count)])
+    else:
+        sub = 'dbpedia_3072_1M_data' if dataset == 'dbpedia3072' else 'dbpedia_openai_1M_data'
+        vectors = np.load(root / f'{sub}/vectors.npy', mmap_mode='r')
+        spec = DATASETS[dataset]
+        assert vectors.shape == (spec.count, spec.dimensions)
+        assert vectors.dtype in (np.float32, np.float16) and count <= spec.count
+        for i in range(start, count, size):
+            yield i, vectors[i:min(i + size, count)]
 
 
 class Store:
@@ -85,7 +101,7 @@ class Store:
         self.col = None
         self.ef = None
         self.swap_bytes = 0
-        offset = 10 if args.dataset == 'deep10m' else 0
+        offset = {'deep10m': 10, 'dbpedia': 20}.get(args.dataset, 0)
         self.http_port = 8800 + offset if args.store == 'chroma' else 8643 + offset
         self.grpc_port = 8644 + offset
 
@@ -182,12 +198,13 @@ class Store:
     def build(self):
         self.start('24g', build=True)
         t0 = time.monotonic()
-        dim = 128 if self.a.dataset == 'sift10m' else 96
+        spec = DATASETS[self.a.dataset]
+        dim = spec.dimensions
         if self.a.store == 'chroma':
             self.a.batch_size = min(self.a.batch_size, self.client.get_max_batch_size())
             self.col = self.client.get_or_create_collection(self.collection,
                 embedding_function=None, configuration={'hnsw': {
-                    'space': 'l2', 'ef_construction': 64, 'max_neighbors': 16,
+                    'space': spec.distance, 'ef_construction': 64, 'max_neighbors': 16,
                     'ef_search': 40, 'num_threads': 6, 'batch_size': 1000,
                     'sync_threshold': 100000}})
             count = self.col.count()
@@ -195,7 +212,8 @@ class Store:
             from qdrant_client import models as m
             if not self.client.collection_exists(self.collection):
                 self.client.create_collection(self.collection,
-                    vectors_config=m.VectorParams(size=dim, distance=m.Distance.EUCLID,
+                    vectors_config=m.VectorParams(size=dim,
+                        distance=m.Distance.COSINE if spec.distance == 'cosine' else m.Distance.EUCLID,
                         memory=m.Memory.CACHED), shard_number=1,
                     hnsw_config=m.HnswConfigDiff(m=16, ef_construct=64,
                         memory=m.Memory.CACHED, max_indexing_threads=6),
@@ -264,7 +282,8 @@ class Store:
             else:
                 raise TimeoutError('index build did not complete within 4 hours')
         metadata = {'store': self.a.store, 'dataset': self.a.dataset,
-            'count': self.a.count, 'dimension': dim, 'm': 16, 'ef_construction': 64,
+            'count': self.a.count, 'dimension': dim, 'distance': spec.distance,
+            'm': 16, 'ef_construction': 64,
             'image': IMAGES[self.a.store], 'build_seconds': time.monotonic()-t0,
             'resumed_from': resumed_from,
             'image_digest': shell('docker', 'image', 'inspect', IMAGES[self.a.store],
@@ -334,18 +353,20 @@ class Store:
         return [p.id for p in r.points]
 
     def calibrate(self, queries, gt):
-        target = TARGETS[self.a.dataset]
+        spec = DATASETS[self.a.dataset]
+        target = spec.target if self.a.target_recall is None else self.a.target_recall
+        calibration_queries = spec.calibration_queries
         results = {}
 
         def recall(ef):
             if ef not in results:
                 self.set_ef(ef)
                 matches = sum(len(set(self.query(q)) & set(g))
-                    for q, g in zip(queries[:CALIBRATION_QUERIES], gt[:CALIBRATION_QUERIES]))
-                results[ef] = matches / (10 * min(len(queries), CALIBRATION_QUERIES))
+                    for q, g in zip(queries[:calibration_queries], gt[:calibration_queries]))
+                results[ef] = matches / (10 * calibration_queries)
                 print(f'calibration ef={ef}: recall@10={results[ef]:.5f}; target={target:.4f}', flush=True)
                 save(self.a.output / f'{self.a.store}-{self.a.dataset}-calibration.json',
-                    {'target': target, 'query_range': [0, CALIBRATION_QUERIES],
+                    {'target': target, 'query_range': [0, calibration_queries],
                      'query_order_seed': QUERY_SEED, 'trials': results})
             return results[ef]
 
@@ -368,7 +389,7 @@ class Store:
             raise RuntimeError(f'could not match target recall: {results}')
         save(self.a.output / f'{self.a.store}-{self.a.dataset}-tuned.json',
             {'ef_search': chosen, 'recall': results[chosen], 'target': target,
-             'calibration_query_range': [0, CALIBRATION_QUERIES],
+             'calibration_query_range': [0, calibration_queries],
              'query_order_seed': QUERY_SEED, 'selection': 'at_least_target',
              'trials': results})
         return chosen
@@ -397,6 +418,7 @@ class Store:
         return total
 
     def measure(self, mode, queries, gt):
+        spec = DATASETS[self.a.dataset]
         memory = '16g' if mode == 'inmem' else '2g'
         self.swap_bytes = self.a.swap_gib * 1024**3 if mode == 'paging' else 0
         tuned = json.loads((self.a.output / f'{self.a.store}-{self.a.dataset}-tuned.json').read_text())
@@ -405,9 +427,10 @@ class Store:
             'memory_limit': memory, 'swap': bool(self.swap_bytes),
             'swap_allowance_bytes': self.swap_bytes,
             'server_cpus': str(self.a.server_cpu), 'client_cpu': self.a.client_cpu,
-            'image': IMAGES[self.a.store], 'count': self.a.count, 'ef_search': tuned['ef_search'],
+            'image': IMAGES[self.a.store], 'count': self.a.count,
+            'dimension': spec.dimensions, 'distance': spec.distance, 'ef_search': tuned['ef_search'],
             'calibration': tuned, 'query_order_seed': QUERY_SEED,
-            'query_range': [CALIBRATION_QUERIES, 10000 if mode == 'inmem' else CALIBRATION_QUERIES+1000]}
+            'query_range': spec.timed_range(mode)}
         try:
             self.start(memory)
             self.attach()
@@ -419,11 +442,12 @@ class Store:
             if mode == 'paging':
                 assert int(result['memory_at_start']['memory.max']) == 2 * 1024**3
                 assert int(result['memory_at_start']['memory.swap.max']) == self.swap_bytes
-            print(f'warming {self.a.store} {self.a.dataset} {mode}: 0/2000', flush=True)
-            for i, q in enumerate(queries[:2000]):
+            warmup = spec.warmup_queries
+            print(f'warming {self.a.store} {self.a.dataset} {mode}: 0/{warmup}', flush=True)
+            for i, q in enumerate(queries[:warmup]):
                 self.query(q)
                 if (i + 1) % 100 == 0:
-                    print(f'warmup {i + 1}/2000', flush=True)
+                    print(f'warmup {i + 1}/{warmup}', flush=True)
             before = self.memory_stats()
             repeats = []
             start, end = result['query_range']
@@ -538,7 +562,8 @@ class Postgres(Store):
         self.client.execute('SET enable_seqscan = off')
         self.table = f'{self.a.dataset}_vectors'
         self.server_settings = settings
-        self.query_sql = f'SELECT id FROM {self.table} ORDER BY embedding <-> %s LIMIT 10'
+        operator = '<=>' if DATASETS[self.a.dataset].distance == 'cosine' else '<->'
+        self.query_sql = f'SELECT id FROM {self.table} ORDER BY embedding {operator} %s LIMIT 10'
 
     def attach(self):
         if self.current_memory == '16g':
@@ -553,8 +578,13 @@ class Postgres(Store):
         self.client.execute(f'SET hnsw.ef_search = {int(ef)}')
 
     def query(self, q):
+        if DATASETS[self.a.dataset].pg_type == 'halfvec':
+            from pgvector import HalfVector
+            param = HalfVector(q)
+        else:
+            param = np.asarray(q, dtype=np.float32)
         cur = self.client.execute(self.query_sql,
-            (np.asarray(q, dtype=np.float32),), prepare=True, binary=True)
+            (param,), prepare=True, binary=True)
         return [row[0] - 1 for row in cur.fetchall()]
 
     def memory_stats(self):
@@ -574,7 +604,7 @@ class Postgres(Store):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--store', choices=IMAGES, required=True)
-    p.add_argument('--dataset', choices=TARGETS, required=True)
+    p.add_argument('--dataset', choices=DATASETS, required=True)
     p.add_argument('--data-root', type=Path, required=True)
     p.add_argument('--work-dir', type=Path, required=True)
     p.add_argument('--output', type=Path, required=True)
@@ -582,7 +612,9 @@ def main():
     p.add_argument('--mode', choices=['inmem', 'oom', 'paging', 'both'], default='both')
     p.add_argument('--swap-gib', type=int, default=16,
                    help='Additional swap allowance in paging mode (default: 16 GiB)')
-    p.add_argument('--count', type=int, default=10_000_000)
+    p.add_argument('--count', type=int, help='Number of base vectors to load (default: full dataset)')
+    p.add_argument('--target-recall', type=float, help='Override the dataset calibration target')
+    p.add_argument('--image', help='Override the Docker image for this store')
     p.add_argument('--batch-size', type=int, default=2000)
     p.add_argument('--repeats', type=int, default=3)
     p.add_argument('--build-cpus', default='2-31')
@@ -590,6 +622,15 @@ def main():
     p.add_argument('--client-cpu', type=int, default=0)
     p.add_argument('--pg-user', default=getpass.getuser())
     a = p.parse_args()
+    spec = DATASETS[a.dataset]
+    if a.count is None:
+        a.count = spec.count
+    if not 1 <= a.count <= spec.count:
+        p.error(f'--count must be between 1 and {spec.count}')
+    if a.target_recall is not None and not 0 < a.target_recall <= 1:
+        p.error('--target-recall must be greater than 0 and at most 1')
+    if a.image:
+        IMAGES[a.store] = a.image
     if a.mode == 'paging' and a.swap_gib <= 0:
         p.error('--swap-gib must be positive in paging mode')
     a.work_dir.mkdir(parents=True, exist_ok=True)
@@ -604,13 +645,14 @@ def main():
         return
     os.sched_setaffinity(0, {a.client_cpu})
     q, gt = inputs(a.data_root, a.dataset)
-    assert len(q) == len(gt) == 10000
-    order = np.random.default_rng(QUERY_SEED).permutation(10000)
+    assert len(q) == len(gt) == spec.queries
+    calibration = spec.calibration_queries
+    order = np.random.default_rng(QUERY_SEED).permutation(spec.queries)
     save(a.output / f'{a.dataset}-query-split.json', {
-        'seed': QUERY_SEED, 'calibration_indices': order[:CALIBRATION_QUERIES].tolist(),
-        'warmup_indices': order[:2000].tolist(),
-        'inmem_indices': order[CALIBRATION_QUERIES:].tolist(),
-        'oom_indices': order[CALIBRATION_QUERIES:CALIBRATION_QUERIES+1000].tolist()})
+        'seed': QUERY_SEED, 'calibration_indices': order[:calibration].tolist(),
+        'warmup_indices': order[:spec.warmup_queries].tolist(),
+        'inmem_indices': order[calibration:].tolist(),
+        'oom_indices': order[calibration:calibration+1000].tolist()})
     q, gt = q[order], gt[order]
     queries = q.tolist()
     if a.action in ('calibrate', 'all'):

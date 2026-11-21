@@ -1,0 +1,74 @@
+{
+  "dataset": "dbpedia",
+  "vectors": 975000,
+  "dimensions": 1536,
+  "distance": "cosine",
+  "calibration_queries": 2000,
+  "warmup_queries": 1000,
+  "inmem_timed_queries": 3000,
+  "oom_timed_queries": 1000,
+  "query_order_seed": 20261115,
+  "server_cpu": 2,
+  "client_cpu": 0,
+  "server_governor": "performance",
+  "cpu_model": "13th Gen Intel(R) Core(TM) i9-13900K",
+  "nvme_model": "Samsung SSD 980 PRO 1TB",
+  "kernel": "6.8.0-138-generic",
+  "inputs": {
+    "dbpedia_openai_1M_data/vectors.npy": {
+      "bytes": 5990400128,
+      "sha256": "5605c09cc553e7fea38cbf025622ab48097edaf4a6f817d85f39579b67c579c9"
+    },
+    "dbpedia_openai_1M_data/tests.jsonl": {
+      "bytes": 173733534,
+      "sha256": "ffa7fbc20d451266a26232fc250fcbbc154d3ba406845cbcc638ebdb837fa747"
+    }
+  },
+  "images": {
+    "pgvector": {
+      "Id": "sha256:99288c5c2f567bc820cdff77cb42e1e84d68e83a9926ee6cc07c3273eb279dbb",
+      "RepoTags": [
+        "pgvector-upstream-bench:0.8.7"
+      ],
+      "RepoDigests": []
+    },
+    "pgvectorfast": {
+      "Id": "sha256:5da14b82bee70370d13dd84edbf6dfe9c79bad1325300e13be14f0e1516aa14b",
+      "RepoTags": [
+        "zxjcarrot/pgvectorfast:0.2.2-pg18-trixie"
+      ],
+      "RepoDigests": [
+        "zxjcarrot/pgvectorfast@sha256:888c0e113b0cbeedead588363520d138121562458583543cba2ecccd06d4adf2"
+      ]
+    },
+    "chroma": {
+      "Id": "sha256:a221f3391b5eabc5b0b293b65958a28f10d7015be67e4d8cc33a5e4e60e6f3ca",
+      "RepoTags": [
+        "chromadb/chroma:1.5.9"
+      ],
+      "RepoDigests": [
+        "chromadb/chroma@sha256:1e0b73a187a28757c572acba508c46f48c9e8b0acaf5c20e6d95cdedce1acdf6"
+      ]
+    },
+    "qdrant": {
+      "Id": "sha256:1d9aa857fe7f737a61a695886ddacbb5beb02f8514ea324afe6f066a2ac1db0e",
+      "RepoTags": [
+        "qdrant/qdrant:v1.20.1"
+      ],
+      "RepoDigests": [
+        "qdrant/qdrant@sha256:d18c8e5061be3eaea2f53fbee1f0bf0382dc59cbb9b7112e41ffcc937ec14220"
+      ]
+    }
+  },
+  "client_packages": {
+    "psycopg": "3.3.9",
+    "pgvector": "0.5.1",
+    "chromadb-client": "1.5.9",
+    "qdrant-client": "1.20.0",
+    "numpy": "2.2.6",
+    "h5py": "3.16.0"
+  },
+  "sys_vm_swappiness": "60",
+  "base_commit": "65ac2bf4e537b27c34284d991b8bbeebda43d8b8",
+  "captured_at_utc": "2026-11-19T02:43:29.390315+00:00"
+}

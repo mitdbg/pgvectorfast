@@ -1088,6 +1088,21 @@ calico_pool_statistics(PG_FUNCTION_ARGS)
         writer_locked, no_optimistic, mismatches, PG_VERSION,
         calico_optimistic_element_fallbacks, calico_optimistic_neighbor_fallbacks);
     calico_append_activation_statistics(&json);
+    appendStringInfo(&json,
+        ",\"dist_filter\":{\"scope\":\"current_backend\",\"buckets\":%u,"
+        "\"queries\":" UINT64_FORMAT ",\"candidates\":" UINT64_FORMAT
+        ",\"cache_hits\":" UINT64_FORMAT ",\"pruned_b3\":" UINT64_FORMAT
+        ",\"pruned_b2\":" UINT64_FORMAT ",\"pruned_lo2\":" UINT64_FORMAT
+        ",\"strong_accept\":" UINT64_FORMAT ",\"full_verified\":" UINT64_FORMAT "}",
+        hnsw_dist_filter_buckets,
+        hnsw_dist_filter_stats.queries,
+        hnsw_dist_filter_stats.candidates,
+        hnsw_dist_filter_stats.cache_hits,
+        hnsw_dist_filter_stats.pruned_b3,
+        hnsw_dist_filter_stats.pruned_b2,
+        hnsw_dist_filter_stats.pruned_lo2,
+        hnsw_dist_filter_stats.strong_accept,
+        hnsw_dist_filter_stats.full_verified);
     appendStringInfoChar(&json, '}');
     PG_RETURN_DATUM(DirectFunctionCall1(jsonb_in, CStringGetDatum(json.data)));
 }

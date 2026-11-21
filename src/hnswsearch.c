@@ -102,11 +102,12 @@ HnswLoadElementOptimisticSlotFast(HnswSupport *support, BlockNumber blkno, Offse
 }
 
 static pg_noinline bool
-HnswLoadFastCandSlow(BlockNumber blkno, OffsetNumber offno,
-					 HnswQuery * q, Relation index, HnswSupport * support,
-					 bool canOptDistance, const Vector *a_vec, Size vec_size,
-					 double maxDistance, bool alwaysAdd,
-					 HnswFastCand *cand_out)
+HnswLoadFastCandSlowImpl(BlockNumber blkno, OffsetNumber offno,
+						 HnswQuery * q, Relation index, HnswSupport * support,
+						 bool canOptDistance, const Vector *a_vec, Size vec_size,
+						 double maxDistance, bool alwaysAdd,
+						 const HnswDistFilterQuery *sq, int populate_tier,
+						 HnswFastCand *cand_out)
 {
 	Buffer		buf;
 	Page		page;
@@ -132,7 +133,8 @@ HnswLoadFastCandSlow(BlockNumber blkno, OffsetNumber offno,
 			retry_slot.frame_id = buf_id;
 			retry_slot.resident = true;
 			retry_slot.opt_valid = true;
-			if (HnswLoadElementOptimisticSlotFast(support, blkno, offno, &retry_slot, NULL,
+			if (populate_tier == 0 &&
+				HnswLoadElementOptimisticSlotFast(support, blkno, offno, &retry_slot, NULL,
 												  a_vec, vec_size,
 												  maxDistance, alwaysAdd,
 												  cand_out, &accepted))
@@ -156,6 +158,9 @@ HnswLoadFastCandSlow(BlockNumber blkno, OffsetNumber offno,
 	else
 		dist = HnswGetDistance(q->value, PointerGetDatum(&etup->data), support);
 
+	if (populate_tier > 0 && sq != NULL && DatumGetPointer(q->value) != NULL)
+		HnswDistFilterInsertPinned(sq, blkno, offno, populate_tier == 2, etup->data.x);
+
 	if (alwaysAdd || dist < maxDistance)
 	{
 		cand_out->distance = dist;
@@ -171,6 +176,18 @@ HnswLoadFastCandSlow(BlockNumber blkno, OffsetNumber offno,
 
 	UnlockReleaseBuffer(buf);
 	return false;
+}
+
+static pg_attribute_always_inline bool
+HnswLoadFastCandSlow(BlockNumber blkno, OffsetNumber offno,
+					 HnswQuery * q, Relation index, HnswSupport * support,
+					 bool canOptDistance, const Vector *a_vec, Size vec_size,
+					 double maxDistance, bool alwaysAdd,
+					 HnswFastCand *cand_out)
+{
+	return HnswLoadFastCandSlowImpl(blkno, offno, q, index, support,
+									canOptDistance, a_vec, vec_size,
+									maxDistance, alwaysAdd, NULL, 0, cand_out);
 }
 
 static pg_noinline void
@@ -422,81 +439,35 @@ HnswFinishPipePrefetch(const char *buf_blocks, CalicoReadHandle *read_handle,
 }
 
 #ifdef HNSW_DIST_FILTER_CAN_AVX2
-static pg_noinline HNSW_DIST_FILTER_TARGET_AVX2 void
-HnswVerifyDistFilteredCandidates(HnswQuery *q, int ef, int lc, int m, int lm,
-							 Relation index, HnswSupport *support,
-							 const HnswUnvisited *unvisited, int unvisitedLength,
-							 CalicoOptimisticSlot *unvisited_slots,
-							 HnswElementTuple *cand_etups, uint16 *cand_limits,
-							 const Vector *queryVec, Size optVecSize,
-							 Size optPrefetchBytes, Size minValidBytes,
-							 const char *buf_blocks, CalicoReadHandle *read_handle,
-							 bool doPipe, const HnswDistFilterQuery *sq,
-							 int32 *slot_idxs, const uint8 *verify_idxs, int n_verify,
-							 BlockNumber p0_page, OffsetNumber p0_off,
-							 uint8 p0_level, int p0_stage, int p0_at_i, uint32 p0_buf_id,
-							 HnswFastCand **c_heap_ptr, int *clen_ptr,
-							 int *ccap_ptr, bool *c_on_stack_ptr,
-							 HnswFastResultCand *w_heap, int *wlen_ptr)
+static pg_attribute_always_inline HNSW_DIST_FILTER_TARGET_AVX2 void
+HnswVerifyDistFilteredSubsetAvx2(HnswQuery *q, int ef, int lc, int m, int lm,
+								   Relation index, HnswSupport *support,
+								   const HnswUnvisited *unvisited,
+								   CalicoOptimisticSlot *unvisited_slots,
+								   HnswElementTuple *cand_etups, uint16 *cand_limits,
+								   const Vector *queryVec, Size optVecSize,
+								   Size optPrefetchBytes, Size minValidBytes,
+								   const char *buf_blocks, CalicoReadHandle *read_handle,
+								   bool doPipe, const HnswDistFilterQuery *sq,
+								   int32 *slot_idxs, const uint8 *sub_idxs, int n_sub,
+								   BlockNumber *p0_page_ptr, OffsetNumber *p0_off_ptr,
+								   uint8 *p0_level_ptr, int *p0_stage_ptr,
+								   int *p0_at_i_ptr, uint32 *p0_buf_id_ptr,
+								   HnswFastCand **c_heap_ptr, int *clen_ptr,
+								   int *ccap_ptr, bool *c_on_stack_ptr,
+								   HnswFastResultCand *w_heap, int *wlen_ptr)
 {
 	int			vi = 0;
 
-	{
-		BlockNumber verify_blks[HNSW_MAX_M * 2];
-		uint16		verify_linps[HNSW_MAX_M * 2];
-		CalicoOptimisticSlot verify_slots[HNSW_MAX_M * 2];
-
-		for (int k = 0; k < n_verify; k++)
-		{
-			int			idx = verify_idxs[k];
-			const ItemPointerData *tid = &unvisited[idx].indextid;
-			BlockNumber blkno = ItemPointerGetBlockNumber(tid);
-			OffsetNumber offno = ItemPointerGetOffsetNumber(tid);
-
-			verify_blks[k] = blkno;
-			verify_linps[k] = likely(offno >= FirstOffsetNumber &&
-									 offno <= (BLCKSZ - SizeOfPageHeaderData) / sizeof(ItemIdData))
-				? (uint16) (offsetof(PageHeaderData, pd_linp) + (offno - 1) * sizeof(ItemIdData))
-				: 0;
-			cand_etups[idx] = NULL;
-			cand_limits[idx] = 0;
-		}
-		(void) calico_optimistic_lookup_batch_slots_noprefetch_linp(read_handle,
-																   verify_blks,
-																   n_verify,
-																   verify_slots,
-																   verify_linps);
-		for (int k = 0; k < n_verify; k++)
-			unvisited_slots[verify_idxs[k]] = verify_slots[k];
-	}
-
-	if (p0_stage == 1)
-	{
-		uint64		opt_ver;
-		void	   *entry_ptr;
-
-		if (likely(calico_optimistic_lookup_handle_frame(read_handle, p0_page,
-														 &opt_ver, &p0_buf_id, &entry_ptr)) &&
-			likely(p0_off >= FirstOffsetNumber &&
-				   p0_off <= (BLCKSZ - SizeOfPageHeaderData) / sizeof(ItemIdData)))
-		{
-			__builtin_prefetch(PageGetItemId(CalicoFramePageBase(buf_blocks, p0_buf_id), p0_off), 0, 3);
-			p0_stage = 2;
-			p0_at_i = 0;
-		}
-		else
-			p0_stage = -1;
-	}
-
-	if (n_verify >= 2)
+	if (n_sub >= 2)
 	{
 		const Vector *cur_vecs[4];
-		int			init_cnt = Min(4, n_verify);
+		int			init_cnt = Min(4, n_sub);
 		bool		have_cur = HnswResolveVerifyBatchVecs(unvisited, unvisited_slots,
 														  cand_etups, cand_limits, buf_blocks,
 														  optPrefetchBytes, minValidBytes,
-														  verify_idxs, 0, init_cnt, cur_vecs) &&
-			HnswValidateVerifyHeaders(cand_etups, queryVec, optVecSize, verify_idxs, 0, init_cnt);
+														  sub_idxs, 0, init_cnt, cur_vecs) &&
+			HnswValidateVerifyHeaders(cand_etups, queryVec, optVecSize, sub_idxs, 0, init_cnt);
 
 		if (have_cur)
 		{
@@ -504,19 +475,20 @@ HnswVerifyDistFilteredCandidates(HnswQuery *q, int ef, int lc, int m, int lm,
 				cur_vecs[k] = cur_vecs[0];
 		}
 
-		while (have_cur && vi + 1 < n_verify)
+		while (have_cur && vi + 1 < n_sub)
 		{
 			const Vector *next_vecs[4];
-			int			cur_cnt = Min(4, n_verify - vi);
-			int			rem_next = n_verify - (vi + cur_cnt);
+			int			cur_cnt = Min(4, n_sub - vi);
+			int			rem_next = n_sub - (vi + cur_cnt);
 			int			next_cnt = Min(4, rem_next);
 			bool		have_next = false;
 			float		dists[4];
 
-			if (p0_stage == 2 && (vi - p0_at_i) >= 4)
+			if (*p0_stage_ptr == 2 && (vi - *p0_at_i_ptr) >= 4)
 			{
-				HnswPrefetchNextNeighborTuple(buf_blocks, p0_buf_id, p0_off, p0_level, m, lm);
-				p0_stage = 3;
+				HnswPrefetchNextNeighborTuple(buf_blocks, *p0_buf_id_ptr, *p0_off_ptr,
+											  *p0_level_ptr, m, lm);
+				*p0_stage_ptr = 3;
 			}
 
 			if (next_cnt >= 2)
@@ -524,7 +496,7 @@ HnswVerifyDistFilteredCandidates(HnswQuery *q, int ef, int lc, int m, int lm,
 				have_next = HnswResolveVerifyBatchVecs(unvisited, unvisited_slots,
 													   cand_etups, cand_limits, buf_blocks,
 													   optPrefetchBytes, minValidBytes,
-													   verify_idxs, vi + cur_cnt, next_cnt, next_vecs);
+													   sub_idxs, vi + cur_cnt, next_cnt, next_vecs);
 				if (have_next)
 				{
 					for (int k = next_cnt; k < 4; k++)
@@ -541,7 +513,7 @@ HnswVerifyDistFilteredCandidates(HnswQuery *q, int ef, int lc, int m, int lm,
 
 			for (int k = 0; k < cur_cnt; k++)
 			{
-				int			idx = verify_idxs[vi + k];
+				int			idx = sub_idxs[vi + k];
 				HnswElementTuple etup = cand_etups[idx];
 				double		dist = (double) dists[k];
 				bool		alwaysAdd = (*wlen_ptr < ef);
@@ -565,25 +537,27 @@ HnswVerifyDistFilteredCandidates(HnswQuery *q, int ef, int lc, int m, int lm,
 					const ItemPointerData *indextid = &unvisited[idx].indextid;
 					HnswFastCand cand;
 
-					if (HnswLoadFastCandSlow(ItemPointerGetBlockNumber(indextid),
-											 ItemPointerGetOffsetNumber(indextid),
-											 q, index, support,
-											 true, queryVec, optVecSize,
-											 maxDist, alwaysAdd, &cand))
+					if (HnswLoadFastCandSlowImpl(ItemPointerGetBlockNumber(indextid),
+												 ItemPointerGetOffsetNumber(indextid),
+												 q, index, support,
+												 true, queryVec, optVecSize,
+												 maxDist, alwaysAdd,
+												 sq, slot_idxs[idx] < 0 ? -slot_idxs[idx] : 0,
+												 &cand))
 					{
 						HnswFastCommitCand(&cand, ef, lc,
 										   c_heap_ptr, clen_ptr, ccap_ptr, c_on_stack_ptr,
 										   w_heap, wlen_ptr);
 						if (doPipe &&
-							((*c_heap_ptr)[0].neighborPage != p0_page ||
-							 (*c_heap_ptr)[0].neighborOffno != p0_off))
+							((*c_heap_ptr)[0].neighborPage != *p0_page_ptr ||
+							 (*c_heap_ptr)[0].neighborOffno != *p0_off_ptr))
 						{
-							p0_page = (*c_heap_ptr)[0].neighborPage;
-							p0_off = (*c_heap_ptr)[0].neighborOffno;
-							p0_level = (*c_heap_ptr)[0].level;
-							calico_optimistic_prefetch_block(read_handle, p0_page);
-							p0_stage = 1;
-							p0_at_i = idx;
+							*p0_page_ptr = (*c_heap_ptr)[0].neighborPage;
+							*p0_off_ptr = (*c_heap_ptr)[0].neighborOffno;
+							*p0_level_ptr = (*c_heap_ptr)[0].level;
+							calico_optimistic_prefetch_block(read_handle, *p0_page_ptr);
+							*p0_stage_ptr = 1;
+							*p0_at_i_ptr = idx;
 						}
 					}
 				}
@@ -598,6 +572,7 @@ HnswVerifyDistFilteredCandidates(HnswQuery *q, int ef, int lc, int m, int lm,
 										 ItemPointerGetOffsetNumber(indextid),
 										 unvisited_slots[idx].entry_ptr,
 										 unvisited_slots[idx].version,
+										 slot_idxs[idx] == -2,
 										 etup->data.x);
 					}
 					if (should_add && likely(ItemPointerIsValid(&nb)))
@@ -615,15 +590,15 @@ HnswVerifyDistFilteredCandidates(HnswQuery *q, int ef, int lc, int m, int lm,
 										   c_heap_ptr, clen_ptr, ccap_ptr, c_on_stack_ptr,
 										   w_heap, wlen_ptr);
 						if (doPipe &&
-							((*c_heap_ptr)[0].neighborPage != p0_page ||
-							 (*c_heap_ptr)[0].neighborOffno != p0_off))
+							((*c_heap_ptr)[0].neighborPage != *p0_page_ptr ||
+							 (*c_heap_ptr)[0].neighborOffno != *p0_off_ptr))
 						{
-							p0_page = (*c_heap_ptr)[0].neighborPage;
-							p0_off = (*c_heap_ptr)[0].neighborOffno;
-							p0_level = (*c_heap_ptr)[0].level;
-							calico_optimistic_prefetch_block(read_handle, p0_page);
-							p0_stage = 1;
-							p0_at_i = idx;
+							*p0_page_ptr = (*c_heap_ptr)[0].neighborPage;
+							*p0_off_ptr = (*c_heap_ptr)[0].neighborOffno;
+							*p0_level_ptr = (*c_heap_ptr)[0].level;
+							calico_optimistic_prefetch_block(read_handle, *p0_page_ptr);
+							*p0_stage_ptr = 1;
+							*p0_at_i_ptr = idx;
 						}
 					}
 				}
@@ -637,16 +612,16 @@ HnswVerifyDistFilteredCandidates(HnswQuery *q, int ef, int lc, int m, int lm,
 				cur_vecs[2] = next_vecs[2];
 				cur_vecs[3] = next_vecs[3];
 				have_cur = HnswValidateVerifyHeaders(cand_etups, queryVec, optVecSize,
-													 verify_idxs, vi, next_cnt);
+													 sub_idxs, vi, next_cnt);
 			}
 			else
 				have_cur = false;
 		}
 	}
 
-	for (; vi < n_verify; vi++)
+	for (; vi < n_sub; vi++)
 	{
-		int			idx = verify_idxs[vi];
+		int			idx = sub_idxs[vi];
 		const ItemPointerData *indextid = &unvisited[idx].indextid;
 		BlockNumber blkno = ItemPointerGetBlockNumber(indextid);
 		OffsetNumber offno = ItemPointerGetOffsetNumber(indextid);
@@ -674,6 +649,7 @@ HnswVerifyDistFilteredCandidates(HnswQuery *q, int ef, int lc, int m, int lm,
 					HnswDistFilterInsert(sq, blkno, offno,
 									 unvisited_slots[idx].entry_ptr,
 									 unvisited_slots[idx].version,
+									 slot_idxs[idx] == -2,
 									 etup_ins->data.x);
 			}
 			if (accepted)
@@ -682,36 +658,218 @@ HnswVerifyDistFilteredCandidates(HnswQuery *q, int ef, int lc, int m, int lm,
 								   c_heap_ptr, clen_ptr, ccap_ptr, c_on_stack_ptr,
 								   w_heap, wlen_ptr);
 				if (doPipe &&
-					((*c_heap_ptr)[0].neighborPage != p0_page ||
-					 (*c_heap_ptr)[0].neighborOffno != p0_off))
+					((*c_heap_ptr)[0].neighborPage != *p0_page_ptr ||
+					 (*c_heap_ptr)[0].neighborOffno != *p0_off_ptr))
 				{
-					p0_page = (*c_heap_ptr)[0].neighborPage;
-					p0_off = (*c_heap_ptr)[0].neighborOffno;
-					p0_level = (*c_heap_ptr)[0].level;
-					calico_optimistic_prefetch_block(read_handle, p0_page);
-					p0_stage = 1;
-					p0_at_i = idx;
+					*p0_page_ptr = (*c_heap_ptr)[0].neighborPage;
+					*p0_off_ptr = (*c_heap_ptr)[0].neighborOffno;
+					*p0_level_ptr = (*c_heap_ptr)[0].level;
+					calico_optimistic_prefetch_block(read_handle, *p0_page_ptr);
+					*p0_stage_ptr = 1;
+					*p0_at_i_ptr = idx;
 				}
 			}
 		}
-		else if (HnswLoadFastCandSlow(blkno, offno, q, index, support,
-									  true, queryVec, optVecSize,
-									  maxDist, alwaysAdd, &cand))
+		else if (HnswLoadFastCandSlowImpl(blkno, offno, q, index, support,
+											true, queryVec, optVecSize,
+											maxDist, alwaysAdd,
+											sq, slot_idxs[idx] < 0 ? -slot_idxs[idx] : 0,
+											&cand))
 		{
 			HnswFastCommitCand(&cand, ef, lc,
 							   c_heap_ptr, clen_ptr, ccap_ptr, c_on_stack_ptr,
 							   w_heap, wlen_ptr);
 			if (doPipe &&
-				((*c_heap_ptr)[0].neighborPage != p0_page ||
-				 (*c_heap_ptr)[0].neighborOffno != p0_off))
+				((*c_heap_ptr)[0].neighborPage != *p0_page_ptr ||
+				 (*c_heap_ptr)[0].neighborOffno != *p0_off_ptr))
 			{
-				p0_page = (*c_heap_ptr)[0].neighborPage;
-				p0_off = (*c_heap_ptr)[0].neighborOffno;
-				p0_level = (*c_heap_ptr)[0].level;
-				calico_optimistic_prefetch_block(read_handle, p0_page);
-				p0_stage = 1;
-				p0_at_i = idx;
+				*p0_page_ptr = (*c_heap_ptr)[0].neighborPage;
+				*p0_off_ptr = (*c_heap_ptr)[0].neighborOffno;
+				*p0_level_ptr = (*c_heap_ptr)[0].level;
+				calico_optimistic_prefetch_block(read_handle, *p0_page_ptr);
+				*p0_stage_ptr = 1;
+				*p0_at_i_ptr = idx;
 			}
+		}
+	}
+}
+
+static pg_noinline HNSW_DIST_FILTER_TARGET_AVX2 void
+HnswVerifyDistFilteredCandidates(HnswQuery *q, int ef, int lc, int m, int lm,
+							 Relation index, HnswSupport *support,
+							 const HnswUnvisited *unvisited, int unvisitedLength,
+							 CalicoOptimisticSlot *unvisited_slots,
+							 HnswElementTuple *cand_etups, uint16 *cand_limits,
+							 const Vector *queryVec, Size optVecSize,
+							 Size optPrefetchBytes, Size minValidBytes,
+							 const char *buf_blocks, CalicoReadHandle *read_handle,
+							 bool doPipe, const HnswDistFilterQuery *sq,
+							 CalicoAsyncBatch **async_batch_ptr,
+							 int32 *slot_idxs, const uint8 *verify_idxs, int n_verify,
+							 BlockNumber p0_page, OffsetNumber p0_off,
+							 uint8 p0_level, int p0_stage, int p0_at_i, uint32 p0_buf_id,
+							 HnswFastCand **c_heap_ptr, int *clen_ptr,
+							 int *ccap_ptr, bool *c_on_stack_ptr,
+							 HnswFastResultCand *w_heap, int *wlen_ptr)
+{
+	BlockNumber verify_blks[HNSW_MAX_M * 2];
+	uint16		verify_linps[HNSW_MAX_M * 2];
+	CalicoOptimisticSlot verify_slots[HNSW_MAX_M * 2];
+	bool		all_opt = true;
+
+	for (int k = 0; k < n_verify; k++)
+	{
+		int			idx = verify_idxs[k];
+		const ItemPointerData *tid = &unvisited[idx].indextid;
+		BlockNumber blkno = ItemPointerGetBlockNumber(tid);
+		OffsetNumber offno = ItemPointerGetOffsetNumber(tid);
+
+		verify_blks[k] = blkno;
+		verify_linps[k] = likely(offno >= FirstOffsetNumber &&
+								 offno <= (BLCKSZ - SizeOfPageHeaderData) / sizeof(ItemIdData))
+			? (uint16) (offsetof(PageHeaderData, pd_linp) + (offno - 1) * sizeof(ItemIdData))
+			: 0;
+		cand_etups[idx] = NULL;
+		cand_limits[idx] = 0;
+	}
+
+	(void) calico_optimistic_lookup_batch_slots_noprefetch_linp(read_handle,
+															   verify_blks,
+															   n_verify,
+															   verify_slots,
+															   verify_linps);
+	for (int k = 0; k < n_verify; k++)
+	{
+		unvisited_slots[verify_idxs[k]] = verify_slots[k];
+		if (unlikely(!verify_slots[k].resident || !verify_slots[k].opt_valid))
+			all_opt = false;
+	}
+
+	if (p0_stage == 1)
+	{
+		uint64		opt_ver;
+		void	   *entry_ptr;
+
+		if (likely(calico_optimistic_lookup_handle_frame(read_handle, p0_page,
+														 &opt_ver, &p0_buf_id, &entry_ptr)) &&
+			likely(p0_off >= FirstOffsetNumber &&
+				   p0_off <= (BLCKSZ - SizeOfPageHeaderData) / sizeof(ItemIdData)))
+		{
+			__builtin_prefetch(PageGetItemId(CalicoFramePageBase(buf_blocks, p0_buf_id), p0_off), 0, 3);
+			p0_stage = 2;
+			p0_at_i = 0;
+		}
+		else
+			p0_stage = -1;
+	}
+
+	if (likely(all_opt))
+	{
+		HnswVerifyDistFilteredSubsetAvx2(q, ef, lc, m, lm, index, support,
+										 unvisited, unvisited_slots,
+										 cand_etups, cand_limits,
+										 queryVec, optVecSize,
+										 optPrefetchBytes, minValidBytes,
+										 buf_blocks, read_handle, doPipe, sq,
+										 slot_idxs, verify_idxs, n_verify,
+										 &p0_page, &p0_off, &p0_level,
+										 &p0_stage, &p0_at_i, &p0_buf_id,
+										 c_heap_ptr, clen_ptr, ccap_ptr, c_on_stack_ptr,
+										 w_heap, wlen_ptr);
+	}
+	else
+	{
+		BlockNumber missing_blocks[HNSW_MAX_M * 2];
+		uint8		res_idxs[HNSW_MAX_M * 2];
+		uint8		rem_idxs[HNSW_MAX_M * 2];
+		BlockNumber rem_blks[HNSW_MAX_M * 2];
+		uint16		rem_linps[HNSW_MAX_M * 2];
+		CalicoOptimisticSlot rem_slots[HNSW_MAX_M * 2];
+		int			missing_count = 0;
+		int			n_res = 0;
+		int			n_rem = 0;
+		CalicoAsyncBatch *batch = NULL;
+
+		for (int k = 0; k < n_verify; k++)
+		{
+			uint8		idx = verify_idxs[k];
+
+			if (verify_slots[k].resident && verify_slots[k].opt_valid)
+				res_idxs[n_res++] = idx;
+			else
+			{
+				if (!verify_slots[k].resident)
+					missing_blocks[missing_count++] = verify_blks[k];
+				rem_idxs[n_rem] = idx;
+				rem_blks[n_rem] = verify_blks[k];
+				rem_linps[n_rem] = verify_linps[k];
+				n_rem++;
+			}
+		}
+
+		if (missing_count > 0)
+		{
+			if (async_batch_ptr != NULL)
+			{
+				if (*async_batch_ptr == NULL)
+					*async_batch_ptr = (CalicoAsyncBatch *) palloc(sizeof(CalicoAsyncBatch));
+				batch = *async_batch_ptr;
+				CalicoAsyncBatchStart(batch,
+									  RelationGetSmgr(index),
+									  index->rd_rel->relpersistence,
+									  MAIN_FORKNUM,
+									  missing_blocks,
+									  missing_count);
+			}
+			else
+			{
+				CalicoReadBuffersAsync(RelationGetSmgr(index),
+									   index->rd_rel->relpersistence,
+									   MAIN_FORKNUM,
+									   missing_blocks,
+									   missing_count);
+			}
+		}
+
+		/* Phase 1: evaluate resident survivors concurrently with io_uring NVMe reads */
+		if (n_res > 0)
+			HnswVerifyDistFilteredSubsetAvx2(q, ef, lc, m, lm, index, support,
+											 unvisited, unvisited_slots,
+											 cand_etups, cand_limits,
+											 queryVec, optVecSize,
+											 optPrefetchBytes, minValidBytes,
+											 buf_blocks, read_handle, doPipe, sq,
+											 slot_idxs, res_idxs, n_res,
+											 &p0_page, &p0_off, &p0_level,
+											 &p0_stage, &p0_at_i, &p0_buf_id,
+											 c_heap_ptr, clen_ptr, ccap_ptr, c_on_stack_ptr,
+											 w_heap, wlen_ptr);
+
+		/* Phase 2: complete io_uring group reads, mark frames ready & evaluate fetched survivors */
+		if (batch != NULL && batch->active)
+			CalicoAsyncBatchFinish(batch);
+
+		if (n_rem > 0)
+		{
+			(void) calico_optimistic_lookup_batch_slots_noprefetch_linp(read_handle,
+																	   rem_blks,
+																	   n_rem,
+																	   rem_slots,
+																	   rem_linps);
+			for (int k = 0; k < n_rem; k++)
+				unvisited_slots[rem_idxs[k]] = rem_slots[k];
+
+			HnswVerifyDistFilteredSubsetAvx2(q, ef, lc, m, lm, index, support,
+											 unvisited, unvisited_slots,
+											 cand_etups, cand_limits,
+											 queryVec, optVecSize,
+											 optPrefetchBytes, minValidBytes,
+											 buf_blocks, read_handle, doPipe, sq,
+											 slot_idxs, rem_idxs, n_rem,
+											 &p0_page, &p0_off, &p0_level,
+											 &p0_stage, &p0_at_i, &p0_buf_id,
+											 c_heap_ptr, clen_ptr, ccap_ptr, c_on_stack_ptr,
+											 w_heap, wlen_ptr);
 		}
 	}
 
@@ -729,7 +887,8 @@ FN_NAME(HnswQuery *q, int ef, int lc, int m, int lm, \
 		const Vector *queryVec, Size optVecSize, \
 		Size optPrefetchBytes, Size minValidBytes, \
 		const char *buf_blocks, CalicoReadHandle *read_handle, \
-		bool doPipe, const HnswDistFilterQuery *sq, const uint64 *key_hashes, \
+		bool doPipe, HnswDistFilterQuery *sq, \
+		CalicoAsyncBatch **async_batch_ptr, const uint64 *key_hashes, \
 		BlockNumber p0_page, OffsetNumber p0_off, \
 		uint8 p0_level, int p0_stage, int p0_at_i, uint32 p0_buf_id, \
 		HnswFastCand **c_heap_ptr, int *clen_ptr, \
@@ -745,17 +904,22 @@ FN_NAME(HnswQuery *q, int ef, int lc, int m, int lm, \
 	int			n_b2 = 0; \
 	int			n_lo2 = 0; \
 	int			n_verify = 0; \
+	uint32		st_hits = 0; \
+	uint32		st_b3 = 0; \
+	uint32		st_b2 = 0; \
+	uint32		st_lo2 = 0; \
+	uint32		st_sa = 0; \
 	const bool	can_prune = (*wlen_ptr >= ef); \
 	for (int j = 0; j < unvisitedLength; j++) \
 	{ \
 		uint64		kh = key_hashes[j]; \
 		uint64		tag = HnswDistFilterTag64FromHash(kh, 0); \
-		int32		sidx = HnswDistFilterLookupFromHashAvx2(kh, tag); \
+		int32		sidx = HnswDistFilterLookupFromHashAvx2(sq, kh, tag); \
 		slot_idxs[j] = sidx; \
 		if (can_prune && sidx >= 0) \
 		{ \
 			hit_idxs[n_hits++] = (uint8) j; \
-			HnswDistFilterPrefetchSlotHeader(sidx); \
+			HnswDistFilterPrefetchSlotHeader(sq, sidx); \
 		} \
 		else \
 		{ \
@@ -764,14 +928,15 @@ FN_NAME(HnswQuery *q, int ef, int lc, int m, int lm, \
 											 ItemPointerGetBlockNumber(&unvisited[j].indextid)); \
 		} \
 	} \
-	if (n_hits > 0) \
+	if (n_hits > 0 && sq->filter_mode != HNSW_DF_MODE_BITPLANE) \
 	{ \
 		int			prime_s = Min(n_hits, 3); \
 		const float half_q_minus_max = sq->is_l2 ? \
 			0.5f * (sq->norm2_q - (float) w_heap[0].distance) : \
 			-(float) w_heap[0].distance; \
+		const HnswDistFilterOps *ops = sq->ops; \
 		for (int k = 0; k < prime_s; k++) \
-			HnswDistFilterPrefetchSlotB3(slot_idxs[hit_idxs[k]]); \
+			ops->prefetch_payload(sq, slot_idxs[hit_idxs[k]]); \
 		for (int k = 0; k < n_hits; k++) \
 		{ \
 			int			j = (int) hit_idxs[k]; \
@@ -781,20 +946,91 @@ FN_NAME(HnswQuery *q, int ef, int lc, int m, int lm, \
 			HnswDistFilterStage1State st; \
 			int			res; \
 			if (k + 3 < n_hits) \
-				HnswDistFilterPrefetchSlotB3(slot_idxs[hit_idxs[k + 3]]); \
+				ops->prefetch_payload(sq, slot_idxs[hit_idxs[k + 3]]); \
+			st.needs_upgrade = false; \
+			res = ops->eval_cand(sq, slot_idxs[j], blkno, offno, half_q_minus_max, &st); \
+			if (likely(res > 0)) \
+			{ \
+				(void) HnswDistFilterCheckAndMarkRef(slot_idxs[j]); \
+				st_hits++; \
+			} \
+			if (res == 1) \
+				st_b3++; \
+			else \
+			{ \
+				if (res == 0 || st.needs_upgrade) \
+					slot_idxs[j] = -1; \
+				else if (res == 2) \
+					st_sa++; \
+				verify_idxs[n_verify++] = (uint8) j; \
+				calico_optimistic_prefetch_block(read_handle, blkno); \
+			} \
+		} \
+	} \
+	else if (n_hits > 0) \
+	{ \
+		int			prime_s = Min(n_hits, 3); \
+		const float half_q_minus_max = sq->is_l2 ? \
+			0.5f * (sq->norm2_q - (float) w_heap[0].distance) : \
+			-(float) w_heap[0].distance; \
+		for (int k = 0; k < prime_s; k++) \
+			HnswDistFilterPrefetchSlotB3(sq, slot_idxs[hit_idxs[k]]); \
+		for (int k = 0; k < n_hits; k++) \
+		{ \
+			int			j = (int) hit_idxs[k]; \
+			const ItemPointerData *tid = &unvisited[j].indextid; \
+			BlockNumber blkno = ItemPointerGetBlockNumber(tid); \
+			OffsetNumber offno = ItemPointerGetOffsetNumber(tid); \
+			HnswDistFilterStage1State st; \
+			int			res; \
+			if (k + 3 < n_hits) \
+				HnswDistFilterPrefetchSlotB3(sq, slot_idxs[hit_idxs[k + 3]]); \
 			res = TRY_B3_FN(sq, slot_idxs[j], blkno, offno, half_q_minus_max, &st); \
-			if (res == 3) \
+			if (likely(res > 0)) \
+			{ \
+				st.l1_was_hot = HnswDistFilterCheckAndMarkRef(slot_idxs[j]); \
+				st_hits++; \
+			} \
+			if (res == 1) \
+				st_b3++; \
+			else if (res == 3) \
 			{ \
 				st.slot_idx = slot_idxs[j]; \
 				st.cand_idx = (uint8) j; \
 				st.blkno = blkno; \
-				b2_cands[n_b2++] = st; \
-				HnswDistFilterPrefetchSlotB2(slot_idxs[j]); \
+				st.offno = offno; \
+				if (sq->l1_has_b2) \
+				{ \
+					st.l2_slot_idx = -1; \
+					b2_cands[n_b2++] = st; \
+					HnswDistFilterPrefetchSlotB2InL1(sq, slot_idxs[j]); \
+				} \
+				else \
+				{ \
+					uint64		kh_l2 = HnswDistFilterL2HashFromL1(key_hashes[j]); \
+					uint64		tag_l2 = HnswDistFilterTag64FromHash(kh_l2, 0); \
+					int32		sidx_l2 = HnswDistFilterLookupFromHashAvx2(sq, kh_l2, tag_l2); \
+					if (sidx_l2 >= 0) \
+					{ \
+						st.l2_slot_idx = sidx_l2; \
+						b2_cands[n_b2++] = st; \
+						HnswDistFilterPrefetchSlotL2(sq, sidx_l2, sq->b1_lines); \
+					} \
+					else \
+					{ \
+						if (st.l1_was_hot) \
+							slot_idxs[j] = -2; \
+						verify_idxs[n_verify++] = (uint8) j; \
+						calico_optimistic_prefetch_block(read_handle, blkno); \
+					} \
+				} \
 			} \
-			else if (res != 1) \
+			else \
 			{ \
 				if (res == 0) \
 					slot_idxs[j] = -1; \
+				else if (res == 2) \
+					st_sa++; \
 				verify_idxs[n_verify++] = (uint8) j; \
 				calico_optimistic_prefetch_block(read_handle, blkno); \
 			} \
@@ -804,15 +1040,42 @@ FN_NAME(HnswQuery *q, int ef, int lc, int m, int lm, \
 			HnswDistFilterStage1State *st = &b2_cands[k]; \
 			int			j = (int) st->cand_idx; \
 			int			res = TRY_B2_FN(sq, st, half_q_minus_max); \
-			if (res == 3) \
+			if (res == 1) \
+				st_b2++; \
+			else if (res == 3) \
 			{ \
-				lo2_cands[n_lo2++] = *st; \
-				HnswDistFilterPrefetchSlotLo2(st->slot_idx); \
+				if (sq->l1_has_lo2) \
+				{ \
+					st->l2_slot_idx = st->slot_idx; \
+					lo2_cands[n_lo2++] = *st; \
+					HnswDistFilterPrefetchSlotLoInL1(sq, st->slot_idx); \
+				} \
+				else \
+				{ \
+					uint64		kh_l2 = HnswDistFilterL2HashFromL1(key_hashes[j]); \
+					uint64		tag_l2 = HnswDistFilterTag64FromHash(kh_l2, 0); \
+					int32		sidx_l2 = HnswDistFilterLookupFromHashAvx2(sq, kh_l2, tag_l2); \
+					if (sidx_l2 >= 0) \
+					{ \
+						st->l2_slot_idx = sidx_l2; \
+						lo2_cands[n_lo2++] = *st; \
+						HnswDistFilterPrefetchSlotL2(sq, sidx_l2, sq->lo2_lines); \
+					} \
+					else \
+					{ \
+						if (st->l1_was_hot) \
+							slot_idxs[j] = -2; \
+						verify_idxs[n_verify++] = (uint8) j; \
+						calico_optimistic_prefetch_block(read_handle, st->blkno); \
+					} \
+				} \
 			} \
-			else if (res != 1) \
+			else \
 			{ \
 				if (res == 0) \
-					slot_idxs[j] = -1; \
+					slot_idxs[j] = sq->l1_has_b2 ? -1 : (st->l1_was_hot ? -2 : slot_idxs[j]); \
+				else if (res == 2) \
+					st_sa++; \
 				verify_idxs[n_verify++] = (uint8) j; \
 				calico_optimistic_prefetch_block(read_handle, st->blkno); \
 			} \
@@ -824,14 +1087,23 @@ FN_NAME(HnswQuery *q, int ef, int lc, int m, int lm, \
 			bool		keep = true; \
 			bool		eval_ok = TRY_LO_FN(sq, st, half_q_minus_max, &keep); \
 			if (!eval_ok) \
-				slot_idxs[j] = -1; \
+				slot_idxs[j] = sq->l1_has_lo2 ? -1 : (st->l1_was_hot ? -2 : slot_idxs[j]); \
 			if (!eval_ok || keep) \
 			{ \
 				verify_idxs[n_verify++] = (uint8) j; \
 				calico_optimistic_prefetch_block(read_handle, st->blkno); \
 			} \
+			else \
+				st_lo2++; \
 		} \
 	} \
+	hnsw_dist_filter_stats.candidates += (uint64) unvisitedLength; \
+	hnsw_dist_filter_stats.cache_hits += (uint64) st_hits; \
+	hnsw_dist_filter_stats.pruned_b3 += (uint64) st_b3; \
+	hnsw_dist_filter_stats.pruned_b2 += (uint64) st_b2; \
+	hnsw_dist_filter_stats.pruned_lo2 += (uint64) st_lo2; \
+	hnsw_dist_filter_stats.strong_accept += (uint64) st_sa; \
+	hnsw_dist_filter_stats.full_verified += (uint64) n_verify; \
 	if (n_verify > 0) \
 		HnswVerifyDistFilteredCandidates(q, ef, lc, m, lm, index, support, \
 									 unvisited, unvisitedLength, unvisited_slots, \
@@ -839,7 +1111,7 @@ FN_NAME(HnswQuery *q, int ef, int lc, int m, int lm, \
 									 queryVec, optVecSize, \
 									 optPrefetchBytes, minValidBytes, \
 									 buf_blocks, read_handle, doPipe, sq, \
-									 slot_idxs, verify_idxs, n_verify, \
+									 async_batch_ptr, slot_idxs, verify_idxs, n_verify, \
 									 p0_page, p0_off, p0_level, p0_stage, p0_at_i, p0_buf_id, \
 									 c_heap_ptr, clen_ptr, ccap_ptr, c_on_stack_ptr, \
 									 w_heap, wlen_ptr); \
@@ -877,7 +1149,8 @@ HnswScoreDiskFastResidentBody(HnswQuery *q, int ef, int lc, int m, int lm,
 		force_avx_fma &&
 #endif
 		doStepPrefetch && canOptDistance && queryVec != NULL &&
-		optPrefetchBytes > 2048 && unvisitedLength >= 4)
+		(optPrefetchBytes > 2048 || queryVec->dim >= HNSW_DIST_FILTER_MIN_DIM) &&
+		unvisitedLength >= 4)
 	{
 		const Vector *cur_vecs[4];
 		bool		have_cur = HnswResolveBatchVecs(unvisited, unvisited_slots,
@@ -1038,7 +1311,8 @@ HnswScoreDiskFastResidentBody(HnswQuery *q, int ef, int lc, int m, int lm,
 		bool		alwaysAdd = (*wlen_ptr < ef);
 		double		maxDist = alwaysAdd ? 0.0 : w_heap[0].distance;
 
-		if (doStepPrefetch && optPrefetchBytes <= 2048)
+		if (doStepPrefetch && optPrefetchBytes <= 2048 &&
+			(queryVec == NULL || queryVec->dim < HNSW_DIST_FILTER_MIN_DIM))
 			HnswSteppedPrefetchAdvance(i, unvisitedLength, unvisited, unvisited_slots,
 									   cand_etups, cand_limits,
 									   optPrefetchBytes, minValidBytes, buf_blocks);
@@ -1233,12 +1507,17 @@ HnswSearchLayerDiskFastCore(char *base, HnswQuery * q, List *ep,
 	doStepPrefetch = (doPrefetch && canOptDistance && optPrefetchBytes > 0);
 	sq.active = false;
 	if (lc == 0 && optActive && doStepPrefetch && queryVec != NULL &&
-		optPrefetchBytes > 2048)
+		queryVec->dim >= HNSW_DIST_FILTER_MIN_DIM)
+	{
 		HnswDistFilterPrepareQuery(&sq,
-							   index->rd_locator.dbOid,
-							   index->rd_locator.relNumber,
-							   (support->vectorDistance == HNSW_VECTOR_DISTANCE_L2),
-							   queryVec);
+								   index->rd_locator.dbOid,
+								   index->rd_locator.relNumber,
+								   (support->vectorDistance == HNSW_VECTOR_DISTANCE_L2),
+								   support->isHalfvec,
+								   queryVec);
+		if (sq.active)
+			hnsw_dist_filter_stats.queries++;
+	}
 
 	if (use_local_v)
 	{
@@ -1401,7 +1680,7 @@ HnswSearchLayerDiskFastCore(char *base, HnswQuery * q, List *ep,
 														  queryVec, optVecSize,
 														  optPrefetchBytes, minValidBytes,
 														  buf_blocks, read_handle, doPipe,
-														  &sq, key_hashes,
+														  &sq, &async_batch, key_hashes,
 														  p0_page, p0_off, p0_level,
 														  p0_stage, p0_at_i, p0_buf_id,
 														  &c_heap, &clen, &ccap, &c_on_stack,
@@ -1413,7 +1692,7 @@ HnswSearchLayerDiskFastCore(char *base, HnswQuery * q, List *ep,
 														  queryVec, optVecSize,
 														  optPrefetchBytes, minValidBytes,
 														  buf_blocks, read_handle, doPipe,
-														  &sq, key_hashes,
+														  &sq, &async_batch, key_hashes,
 														  p0_page, p0_off, p0_level,
 														  p0_stage, p0_at_i, p0_buf_id,
 														  &c_heap, &clen, &ccap, &c_on_stack,
@@ -1570,7 +1849,8 @@ HnswScoreUpperResidentBody(HnswQuery *q, int lc, Relation index, HnswSupport *su
 		force_avx_fma &&
 #endif
 		doStepPrefetch && canOptDistance && queryVec != NULL &&
-		optPrefetchBytes > 2048 && unvisitedLength >= 4)
+		(optPrefetchBytes > 2048 || queryVec->dim >= HNSW_DIST_FILTER_MIN_DIM) &&
+		unvisitedLength >= 4)
 	{
 		const Vector *cur_vecs[4];
 		bool		have_cur = HnswResolveBatchVecs(unvisited, unvisited_slots,
@@ -1679,7 +1959,8 @@ HnswScoreUpperResidentBody(HnswQuery *q, int lc, Relation index, HnswSupport *su
 		HnswFastCand cand;
 		bool		accepted = false;
 
-		if (doStepPrefetch && optPrefetchBytes <= 2048)
+		if (doStepPrefetch && optPrefetchBytes <= 2048 &&
+			(queryVec == NULL || queryVec->dim < HNSW_DIST_FILTER_MIN_DIM))
 			HnswSteppedPrefetchAdvance(i, unvisitedLength, unvisited,
 									   unvisited_slots, cand_etups,
 									   cand_limits, optPrefetchBytes,

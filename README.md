@@ -8,10 +8,10 @@ Based on [pgvector](https://github.com/pgvector/pgvector/), pgvectorfast is a st
 <table>
   <tr>
     <td width="50%" valign="top">
-      <a href="assets/hnsw_inmem.png"><img src="assets/hnsw_inmem.png" alt="In-Memory HNSW Throughput (QPS): pgvector, pgvectorfast, Chroma, and Qdrant" width="100%" /></a>
+      <a href="assets/hnsw_inmem.png"><img src="assets/hnsw_inmem.png" alt="HNSW throughput at 16 GiB RAM on SIFT10M, DEEP10M, and DBpedia for pgvector, Chroma, Qdrant, and pgvectorfast" width="100%" /></a>
     </td>
     <td width="50%" valign="top">
-      <a href="assets/hnsw_oom.png"><img src="assets/hnsw_oom.png" alt="Larger-Than-Memory HNSW Throughput (QPS): pgvector, pgvectorfast, Chroma, and Qdrant" width="100%" /></a>
+      <a href="assets/hnsw_oom.png"><img src="assets/hnsw_oom.png" alt="HNSW throughput at 2 GiB RAM on SIFT10M, DEEP10M, and DBpedia for pgvector, Chroma, Qdrant, and pgvectorfast" width="100%" /></a>
     </td>
   </tr>
   <tr>
