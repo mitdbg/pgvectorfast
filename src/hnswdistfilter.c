@@ -2051,6 +2051,18 @@ HnswSpectralRecomputeBasisAvx2(HnswSpectralRelState *rel)
 }
 
 HNSW_DIST_FILTER_TARGET_AVX2
+static inline void
+HnswSpectralSubVecAvx2(const float *a, const float *b, float *out, int dim)
+{
+	int			i;
+
+	for (i = 0; i + 8 <= dim; i += 8)
+		_mm256_storeu_ps(out + i, _mm256_sub_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
+	for (; i < dim; i++)
+		out[i] = a[i] - b[i];
+}
+
+HNSW_DIST_FILTER_TARGET_AVX2
 static void
 HnswSpectralProjectAndSubtractAvx2(const float *x_in,
 								   const float basis[HNSW_SPECTRAL_RANK][HNSW_DIST_FILTER_MAX_DIM],
@@ -2250,23 +2262,43 @@ HnswSpectralObserveVectorAvx2(Oid dbOid, RelFileNumber relNode, uint16 dim, cons
 	bool		should_insert = false;
 	uint32		slot_idx = 0;
 
+	static uint32 local_seen_batch = 0;
+
 	if (rel == NULL)
 		return;
 
-	seen = pg_atomic_fetch_add_u64(&rel->seen_count, 1ULL) + 1ULL;
-	if (seen <= HNSW_SPECTRAL_RESERVOIR_CAP)
+	if (pg_atomic_read_u64(&rel->seen_count) >= 4096ULL)
 	{
-		should_insert = true;
+		if ((++local_seen_batch & 31U) != 0)
+			return;
+		seen = pg_atomic_fetch_add_u64(&rel->seen_count, 32ULL) + 32ULL;
+		{
+			uint32		r = (uint32) hnsw_dist_filter_mix64(seen ^ (uint64) rel->rng_state);
+
+			if ((uint64) (r % (uint32) seen) < (uint64) HNSW_SPECTRAL_RESERVOIR_CAP * 32ULL)
+			{
+				should_insert = true;
+				slot_idx = r % HNSW_SPECTRAL_RESERVOIR_CAP;
+			}
+		}
 	}
 	else
 	{
-		/* Vitter Reservoir sampling: keep with prob 512 / seen */
-		uint32		r = (uint32) hnsw_dist_filter_mix64(seen ^ (uint64) rel->rng_state);
-
-		if ((uint64) (r % (uint32) seen) < HNSW_SPECTRAL_RESERVOIR_CAP)
+		seen = pg_atomic_fetch_add_u64(&rel->seen_count, 1ULL) + 1ULL;
+		if (seen <= HNSW_SPECTRAL_RESERVOIR_CAP)
 		{
 			should_insert = true;
-			slot_idx = r % HNSW_SPECTRAL_RESERVOIR_CAP;
+		}
+		else
+		{
+			/* Vitter Reservoir sampling: keep with prob 512 / seen */
+			uint32		r = (uint32) hnsw_dist_filter_mix64(seen ^ (uint64) rel->rng_state);
+
+			if ((uint64) (r % (uint32) seen) < HNSW_SPECTRAL_RESERVOIR_CAP)
+			{
+				should_insert = true;
+				slot_idx = r % HNSW_SPECTRAL_RESERVOIR_CAP;
+			}
 		}
 	}
 
@@ -2373,10 +2405,7 @@ HnswSpectralPrepareEpochAvx2(const HnswDistFilterQuery *sq,
 			qp->q_dot_mu = q_dot_mu;
 			qp->q_uses_mu = (norm2_centered <= sq->norm2_q && norm2_centered > 1e-20f);
 			if (qp->q_uses_mu)
-			{
-				for (int j = 0; j < dim; j++)
-					q_work[j] = sq->q_raw[j] - hnsw_sp_cache_mu[cslot][j];
-			}
+				HnswSpectralSubVecAvx2(sq->q_raw, hnsw_sp_cache_mu[cslot], q_work, dim);
 			else
 				memcpy(q_work, sq->q_raw, (Size) dim * sizeof(float));
 		}
@@ -2496,6 +2525,7 @@ HnswSpectralEncodeSlotAvx2(const HnswDistFilterQuery *sq, const float *x_src,
 	bool		uses_mu = false;
 	float		dot_x_mu = 0.0f;
 	float		scale_top = 0.0f;
+	float		norm2_work = norm2;
 	float		norm2_res;
 	float		raw_ip = 0.0f;
 	float		norm2_sub = 0.0f;
@@ -2532,8 +2562,8 @@ HnswSpectralEncodeSlotAvx2(const HnswDistFilterQuery *sq, const float *x_src,
 			uses_mu = (norm2_centered <= norm2 && norm2_centered > 1e-20f);
 			if (uses_mu)
 			{
-				for (int j = 0; j < dim; j++)
-					x_work[j] = x_src[j] - hnsw_sp_cache_mu[cslot][j];
+				norm2_work = norm2_centered;
+				HnswSpectralSubVecAvx2(x_src, hnsw_sp_cache_mu[cslot], x_work, dim);
 			}
 			else
 				memcpy(x_work, x_src, (Size) dim * sizeof(float));
@@ -2576,14 +2606,27 @@ HnswSpectralEncodeSlotAvx2(const HnswDistFilterQuery *sq, const float *x_src,
 								   scale_top, x_top_i8, x_res);
 		memcpy(slot->payload, x_top_i8, HNSW_SPECTRAL_RANK);
 		res_dst = slot->payload + HNSW_SPECTRAL_RANK;
+		{
+			float		sub_e = 0.0f;
+
+			for (int k = 0; k < HNSW_SPECTRAL_RANK; k++)
+			{
+				float		deq = (float) x_top_i8[k] * scale_top;
+
+				sub_e += 2.0f * x_top[k] * deq - deq * deq;
+			}
+			norm2_res = norm2_work - sub_e;
+			if (unlikely(norm2_res <= 1e-20f))
+				norm2_res = HnswSpectralDotF32Avx2(x_res, x_res, dim);
+		}
 	}
 	else
 	{
 		memcpy(x_res, x_work, (Size) dim * sizeof(float));
 		res_dst = slot->payload;
+		norm2_res = norm2_work;
 	}
 
-	norm2_res = HnswSpectralDotF32Avx2(x_res, x_res, dim);
 	if (unlikely(norm2_res <= 1e-20f))
 		return false;
 
