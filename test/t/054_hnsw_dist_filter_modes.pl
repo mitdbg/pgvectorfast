@@ -212,6 +212,40 @@ for my $tc (
 	cmp_ok($hits / 40, '>=', 0.90, "spectral_split $tc->{label} recall >= 0.90");
 }
 
+# 4b. Verify generalized hnsw.spectral_max_tiers = 1..4 on 1024d clustered & 256d isotropic
+for my $tiers (1, 2, 3, 4)
+{
+	for my $tc (
+		{ table => 'items_1024', dim => 1024, mk => \&make_clustered_vec, label => '1024d clustered' },
+		{ table => 'items_256_iso', dim => 256, mk => \&make_iso_vec, label => '256d isotropic' }
+	)
+	{
+		my $hits = 0;
+		for my $s (1 .. 4)
+		{
+			my $qv = $tc->{mk}->($tc->{dim}, $s * 2.71 + $tiers);
+			my @truth = split("\n", $node->safe_psql('postgres', qq{
+				SET enable_seqscan = on;
+				SET enable_indexscan = off;
+				SELECT id FROM $tc->{table} ORDER BY v <=> '$qv' LIMIT 10;
+			}));
+			my %truth_set = map { $_ => 1 } @truth;
+			my @res = split("\n", $node->safe_psql('postgres', qq{
+				SET enable_seqscan = off;
+				SET hnsw.enable_dist_filter = on;
+				SET hnsw.dist_filter_mode = 'spectral_split';
+				SET hnsw.spectral_max_tiers = $tiers;
+				SET hnsw.ef_search = 96;
+				SELECT id FROM $tc->{table} ORDER BY v <=> '$qv' LIMIT 10;
+				SELECT id FROM $tc->{table} ORDER BY v <=> '$qv' LIMIT 10;
+			}));
+			my @res2 = @res[10 .. 19];
+			$hits += scalar grep { exists $truth_set{$_} } @res2;
+		}
+		cmp_ok($hits / 40, '>=', 0.90, "spectral_split max_tiers=$tiers $tc->{label} recall >= 0.90");
+	}
+}
+
 # 5. Distribution shift + concurrent workload under spectral_split
 my $q1024 = make_clustered_vec(1024, 5.55);
 my $shift_vec_expr = "ARRAY(SELECT (CASE WHEN j > 512 AND j <= 544 THEN 3.0 * cos(j * 0.41 + random()) ELSE 0.05 * (random() - 0.5) END)::real FROM generate_series(1, 1024) j)::real[]::vector(1024)";

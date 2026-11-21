@@ -159,7 +159,7 @@ HnswLoadFastCandSlowImpl(BlockNumber blkno, OffsetNumber offno,
 		dist = HnswGetDistance(q->value, PointerGetDatum(&etup->data), support);
 
 	if (populate_tier > 0 && sq != NULL && DatumGetPointer(q->value) != NULL)
-		HnswDistFilterInsertPinned(sq, blkno, offno, populate_tier == 2, etup->data.x);
+		HnswDistFilterInsertPinned(sq, blkno, offno, (uint8) (populate_tier - 1), etup->data.x);
 
 	if (alwaysAdd || dist < maxDistance)
 	{
@@ -572,7 +572,7 @@ HnswVerifyDistFilteredSubsetAvx2(HnswQuery *q, int ef, int lc, int m, int lm,
 										 ItemPointerGetOffsetNumber(indextid),
 										 unvisited_slots[idx].entry_ptr,
 										 unvisited_slots[idx].version,
-										 slot_idxs[idx] == -2,
+										 (uint8) (-slot_idxs[idx] - 1),
 										 etup->data.x);
 					}
 					if (should_add && likely(ItemPointerIsValid(&nb)))
@@ -649,7 +649,7 @@ HnswVerifyDistFilteredSubsetAvx2(HnswQuery *q, int ef, int lc, int m, int lm,
 					HnswDistFilterInsert(sq, blkno, offno,
 									 unvisited_slots[idx].entry_ptr,
 									 unvisited_slots[idx].version,
-									 slot_idxs[idx] == -2,
+									 (uint8) (-slot_idxs[idx] - 1),
 									 etup_ins->data.x);
 			}
 			if (accepted)
@@ -935,6 +935,7 @@ FN_NAME(HnswQuery *q, int ef, int lc, int m, int lm, \
 			0.5f * (sq->norm2_q - (float) w_heap[0].distance) : \
 			-(float) w_heap[0].distance; \
 		const HnswDistFilterOps *ops = sq->ops; \
+		const int	max_tiers = (ops->eval_tier != NULL) ? (int) sq->sp_max_tiers : 1; \
 		for (int k = 0; k < prime_s; k++) \
 			ops->prefetch_payload(sq, slot_idxs[hit_idxs[k]]); \
 		for (int k = 0; k < n_hits; k++) \
@@ -951,19 +952,98 @@ FN_NAME(HnswQuery *q, int ef, int lc, int m, int lm, \
 			res = ops->eval_cand(sq, slot_idxs[j], blkno, offno, half_q_minus_max, &st); \
 			if (likely(res > 0)) \
 			{ \
-				(void) HnswDistFilterCheckAndMarkRef(slot_idxs[j]); \
+				st.l1_was_hot = HnswDistFilterCheckAndMarkRef(slot_idxs[j]); \
 				st_hits++; \
 			} \
 			if (res == 1) \
 				st_b3++; \
+			else if (res == 3 && max_tiers >= 2) \
+			{ \
+				uint64		kh_l2 = HnswDistFilterTierHashFromL1(key_hashes[j], 1); \
+				uint64		tag_l2 = HnswDistFilterTag64FromHash(kh_l2, 0); \
+				int32		sidx_l2 = HnswDistFilterLookupFromHashAvx2(sq, kh_l2, tag_l2); \
+				if (sidx_l2 >= 0) \
+				{ \
+					st.slot_idx = slot_idxs[j]; \
+					st.cand_idx = (uint8) j; \
+					st.l2_slot_idx = sidx_l2; \
+					b2_cands[n_b2++] = st; \
+					HnswDistFilterPrefetchSlotL2(sq, sidx_l2, sq->b1_lines); \
+				} \
+				else \
+				{ \
+					if (st.needs_upgrade) \
+						slot_idxs[j] = -1; \
+					else if (st.l1_was_hot) \
+						slot_idxs[j] = -2; \
+					verify_idxs[n_verify++] = (uint8) j; \
+					calico_optimistic_prefetch_block(read_handle, blkno); \
+				} \
+			} \
 			else \
 			{ \
 				if (res == 0 || st.needs_upgrade) \
 					slot_idxs[j] = -1; \
-				else if (res == 2) \
+				else if (res == 2 || res == 3) \
 					st_sa++; \
 				verify_idxs[n_verify++] = (uint8) j; \
 				calico_optimistic_prefetch_block(read_handle, blkno); \
+			} \
+		} \
+		if (n_b2 > 0) \
+		{ \
+			HnswDistFilterStage1State tier_next[HNSW_MAX_M * 2]; \
+			int			n_cur = n_b2; \
+			for (int tier = 1; tier < max_tiers && n_cur > 0; tier++) \
+			{ \
+				int			n_next = 0; \
+				for (int k = 0; k < n_cur; k++) \
+				{ \
+					HnswDistFilterStage1State *st = &b2_cands[k]; \
+					int			j = (int) st->cand_idx; \
+					int			res = ops->eval_tier(sq, st, (uint8) tier, half_q_minus_max); \
+					if (res == 1) \
+					{ \
+						if (tier == 1) \
+							st_b2++; \
+						else \
+							st_lo2++; \
+					} \
+					else if (res == 3 && (tier + 1) < max_tiers) \
+					{ \
+						uint8		nt = (uint8) (tier + 1); \
+						uint64		kh_nt = HnswDistFilterTierHashFromL1(key_hashes[j], nt); \
+						uint64		tag_nt = HnswDistFilterTag64FromHash(kh_nt, 0); \
+						int32		sidx_nt = HnswDistFilterLookupFromHashAvx2(sq, kh_nt, tag_nt); \
+						if (sidx_nt >= 0) \
+						{ \
+							st->l2_slot_idx = sidx_nt; \
+							tier_next[n_next++] = *st; \
+							HnswDistFilterPrefetchSlotL2(sq, sidx_nt, sq->b1_lines); \
+						} \
+						else \
+						{ \
+							if (st->needs_upgrade) \
+								slot_idxs[j] = -1; \
+							else if (st->l1_was_hot) \
+								slot_idxs[j] = -(int32) (nt + 1U); \
+							verify_idxs[n_verify++] = (uint8) j; \
+							calico_optimistic_prefetch_block(read_handle, st->blkno); \
+						} \
+					} \
+					else \
+					{ \
+						if (res == 0) \
+							slot_idxs[j] = st->needs_upgrade ? -1 : (st->l1_was_hot ? -(int32) (tier + 1U) : slot_idxs[j]); \
+						else \
+							st_sa++; \
+						verify_idxs[n_verify++] = (uint8) j; \
+						calico_optimistic_prefetch_block(read_handle, st->blkno); \
+					} \
+				} \
+				for (int k = 0; k < n_next; k++) \
+					b2_cands[k] = tier_next[k]; \
+				n_cur = n_next; \
 			} \
 		} \
 	} \

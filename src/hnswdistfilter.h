@@ -38,6 +38,8 @@
 #define HNSW_DIST_FILTER_BLKGEN_BUCKETS	4096U
 #define HNSW_DIST_FILTER_BLKGEN_MASK	(HNSW_DIST_FILTER_BLKGEN_BUCKETS - 1U)
 #define HNSW_DIST_FILTER_L2_FLAG		0x8000U
+#define HNSW_DIST_FILTER_TIER_MASK		0xE000U
+#define HNSW_SPECTRAL_MAX_TIERS_LIMIT	4
 #define HNSW_SPECTRAL_RANK				32
 #define HNSW_SPECTRAL_RESERVOIR_CAP		512
 #define HNSW_SPECTRAL_MAX_EPOCHS		4
@@ -117,6 +119,7 @@ typedef struct HnswSpectralQueryEpoch
 	bool		q_uses_mu;
 	bool		res_1b;
 	uint16		res_nchunks1;
+	uint16		half_chunks1;
 	float		q_dot_mu;
 	float		norm2_mu;
 	float		q_scale_top;
@@ -124,6 +127,7 @@ typedef struct HnswSpectralQueryEpoch
 	float		q_res_norm2;
 	float		q_res_ks2_norm2;
 	int32		C_q;
+	int32		C_q_05;
 	int8		q_top_i8[HNSW_SPECTRAL_RANK];
 	int8		q_res_i8[HNSW_DIST_FILTER_MAX_DIM];
 }			HnswSpectralQueryEpoch;
@@ -137,12 +141,16 @@ typedef struct HnswDistFilterOps
 	const char *name;
 	void		(*prepare_query) (struct HnswDistFilterQuery *sq, const float *q_src);
 	bool		(*encode_slot) (const struct HnswDistFilterQuery *sq, const float *x_src,
-								float norm2, HnswDistFilterSlot *slot, bool is_l2_tier);
+								float norm2, HnswDistFilterSlot *slot, uint8 tier);
 	void		(*prefetch_payload) (const struct HnswDistFilterQuery *sq, int32 slot_idx);
 	int			(*eval_cand) (struct HnswDistFilterQuery *sq, int32 slot_idx,
 							  BlockNumber blkno, OffsetNumber offno,
 							  float half_q_minus_max,
 							  struct HnswDistFilterStage1State *st);
+	int			(*eval_tier) (struct HnswDistFilterQuery *sq,
+							  struct HnswDistFilterStage1State *st,
+							  uint8 tier,
+							  float half_q_minus_max);
 }			HnswDistFilterOps;
 
 typedef struct HnswDistFilterQuery
@@ -156,6 +164,7 @@ typedef struct HnswDistFilterQuery
 	uint8		group_ways;
 	uint8		b1_lines;
 	uint8		lo2_lines;
+	uint8		sp_max_tiers;
 	uint8		way_mask0;
 	uint8		way_mask1;
 	uint8		way_mask2;
@@ -201,6 +210,7 @@ typedef struct HnswDistFilterStats
 
 extern PGDLLIMPORT bool hnsw_enable_dist_filter;
 extern PGDLLIMPORT int hnsw_dist_filter_mode;
+extern PGDLLIMPORT int hnsw_spectral_max_tiers;
 extern PGDLLIMPORT int hnsw_dist_filter_cache_mb;
 extern PGDLLIMPORT bool hnsw_dist_filter_cpu_ok;
 extern PGDLLIMPORT bool hnsw_dist_filter_cpu_vnni;
@@ -224,12 +234,12 @@ extern void HnswDistFilterPrepareQuery(HnswDistFilterQuery *sq,
 extern void HnswDistFilterInsert(const HnswDistFilterQuery *sq,
 								 BlockNumber blkno, OffsetNumber offno,
 								 void *entry_ptr, uint64 opt_ver,
-								 bool is_l2_tier,
+								 uint8 tier,
 								 const void *x_vec);
 
 extern void HnswDistFilterInsertPinned(const HnswDistFilterQuery *sq,
 									   BlockNumber blkno, OffsetNumber offno,
-									   bool is_l2_tier,
+									   uint8 tier,
 									   const void *x_vec);
 
 extern const HnswDistFilterOps *HnswDistFilterOpsGet(HnswDistFilterMode mode);
@@ -261,6 +271,38 @@ static inline uint64
 HnswDistFilterL2HashFromL1(uint64 kh_l1)
 {
 	return hnsw_dist_filter_mix64(kh_l1 ^ UINT64CONST(0xA5A5A5A55A5A5A5A));
+}
+
+static inline uint64
+HnswDistFilterTierHashFromL1(uint64 kh_l1, uint8 tier)
+{
+	switch (tier)
+	{
+		case 0:
+			return kh_l1;
+		case 1:
+			return HnswDistFilterL2HashFromL1(kh_l1);
+		case 2:
+			return hnsw_dist_filter_mix64(kh_l1 ^ UINT64CONST(0x3C3C3C3CC3C3C3C3));
+		default:
+			return hnsw_dist_filter_mix64(kh_l1 ^ UINT64CONST(0x6969696996969696));
+	}
+}
+
+static inline uint16
+HnswDistFilterTierFlag(uint8 tier)
+{
+	switch (tier)
+	{
+		case 0:
+			return 0U;
+		case 1:
+			return HNSW_DIST_FILTER_L2_FLAG;
+		case 2:
+			return 0x4000U;
+		default:
+			return 0xC000U;
+	}
 }
 
 static inline uint64
@@ -646,6 +688,7 @@ typedef struct HnswDistFilterStage1State
 	BlockNumber blkno;
 	OffsetNumber offno;
 	uint16		bg_idx;
+	uint16		sp_basis_epoch;
 	uint8		cand_idx;
 	bool		l1_was_hot;
 	bool		needs_upgrade;
@@ -659,6 +702,8 @@ typedef struct HnswDistFilterStage1State
 	float		err_coef_x;
 	float		scale_hi;
 	float		err_coef_hi;
+	float		sp_mu_plus_top;
+	float		sp_norm2_res;
 }			HnswDistFilterStage1State;
 
 static inline int

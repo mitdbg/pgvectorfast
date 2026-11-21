@@ -135,6 +135,10 @@ HnswInit(void)
 							 HNSW_DF_MODE_BITPLANE, hnsw_dist_filter_mode_options,
 							 PGC_USERSET, 0, NULL, NULL, NULL);
 
+	DefineCustomIntVariable("hnsw.spectral_max_tiers", "Maximum progressive tiers for spectral_split distance filter (1..4)",
+							NULL, &hnsw_spectral_max_tiers,
+							2, 1, HNSW_SPECTRAL_MAX_TIERS_LIMIT, PGC_USERSET, 0, NULL, NULL, NULL);
+
 	if (process_shared_preload_libraries_in_progress)
 		DefineCustomIntVariable("hnsw.dist_filter_cache_mb", "Shared memory budget in MB for HNSW distance filter cache (-1 = ~20% of shared_buffers)",
 								NULL, &hnsw_dist_filter_cache_mb,

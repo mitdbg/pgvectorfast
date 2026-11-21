@@ -22,13 +22,17 @@ PG_BIN = Path("/tmp/pgvf_work/pg18/bin")
 BENCH_ROOT = Path("/mnt/dbfork-xfs/pgvector_bench")
 
 MODES = [
-    ("no_filter", False, "bitplane"),
-    ("bitplane", True, "bitplane"),
-    ("rabitq", True, "rabitq"),
-    ("rabitq_ssd", True, "rabitq_ssd"),
-    ("exrabitq_2b", True, "exrabitq_2b"),
-    ("exrabitq_4b", True, "exrabitq_4b"),
-    ("spectral_split", True, "spectral_split"),
+    ("no_filter", False, "bitplane", None),
+    ("bitplane", True, "bitplane", None),
+    ("rabitq", True, "rabitq", None),
+    ("rabitq_ssd", True, "rabitq_ssd", None),
+    ("exrabitq_2b", True, "exrabitq_2b", None),
+    ("exrabitq_4b", True, "exrabitq_4b", None),
+    ("spectral_split", True, "spectral_split", 2),
+    ("spectral_t1", True, "spectral_split", 1),
+    ("spectral_t2", True, "spectral_split", 2),
+    ("spectral_t3", True, "spectral_split", 3),
+    ("spectral_t4", True, "spectral_split", 4),
 ]
 
 # Memory sweeps expressed as fractions of the built HNSW index size:
@@ -170,7 +174,7 @@ def copy_binary_batches(conn, table, train, pg_type, batch_size=2000):
         cp.write(struct.pack(">h", -1))
 
 
-def run_dataset_bench(dataset, work_root, port, ef_search, build_workers, sweep_ratios):
+def run_dataset_bench(dataset, work_root, port, ef_search, build_workers, sweep_ratios, selected_modes=None, repeats=4):
     n_warmup, n_timed = QUERY_COUNTS[dataset]
     train, test, gt, metric, pg_type = load_dataset(dataset, n_warmup + n_timed)
     n_base, dim = train.shape
@@ -237,34 +241,59 @@ def run_dataset_bench(dataset, work_root, port, ef_search, build_workers, sweep_
                     if aconn.execute("SELECT calico.status()").fetchone()[0] != "calico":
                         aconn.execute("CALL calico.activate(30000)")
                     assert aconn.execute("SELECT calico.status()").fetchone()[0] == "calico"
-                for mode_label, enable_df, df_mode in MODES:
+                for mode_label, enable_df, df_mode, sp_tiers in MODES:
+                    if selected_modes is not None and mode_label not in selected_modes:
+                        continue
                     with psycopg.connect(host=str(socket_dir), port=port, user=getpass.getuser(),
                                          dbname="postgres", autocommit=True) as mconn:
                         mconn.execute("SET enable_seqscan = off")
                         mconn.execute(f"SET hnsw.ef_search = {ef_search}")
                         mconn.execute(f"SET hnsw.enable_dist_filter = {'on' if enable_df else 'off'}")
                         mconn.execute(f"SET hnsw.dist_filter_mode = '{df_mode}'")
+                        if sp_tiers is not None:
+                            mconn.execute(f"SET hnsw.spectral_max_tiers = {sp_tiers}")
 
                         for qv in warmup_q:
                             mconn.execute(sql, (qv,)).fetchall()
 
-                        st_before = json.loads(mconn.execute("SELECT calico.pool_statistics()::text").fetchone()[0])
-                        io_before = mconn.execute(
-                            "SELECT COALESCE(idx_blks_read, 0), COALESCE(idx_blks_hit, 0) "
-                            "FROM pg_statio_user_indexes WHERE indexrelname = %s",
-                            (f"{table}_hnsw_idx",),
-                        ).fetchone()
-
                         lat_ms = []
-                        hits = 0
-                        t_start = time.perf_counter()
-                        for qi, qv in enumerate(timed_q):
-                            qs = time.perf_counter()
-                            rows = mconn.execute(sql, (qv,)).fetchall()
-                            lat_ms.append((time.perf_counter() - qs) * 1000.0)
-                            got = {r[0] for r in rows}
-                            hits += len(got & set(timed_gt[qi].tolist()))
-                        elapsed = time.perf_counter() - t_start
+                        total_hits = 0
+                        total_elapsed = 0.0
+                        total_queries = 0
+                        st_before = None
+                        io_before = None
+                        for rep in range(1, repeats + 1):
+                            if rep == 2:
+                                st_before = json.loads(mconn.execute("SELECT calico.pool_statistics()::text").fetchone()[0])
+                                io_before = mconn.execute(
+                                    "SELECT COALESCE(idx_blks_read, 0), COALESCE(idx_blks_hit, 0) "
+                                    "FROM pg_statio_user_indexes WHERE indexrelname = %s",
+                                    (f"{table}_hnsw_idx",),
+                                ).fetchone()
+
+                            rep_hits = 0
+                            t_start = time.perf_counter()
+                            for qi, qv in enumerate(timed_q):
+                                qs = time.perf_counter()
+                                rows = mconn.execute(sql, (qv,)).fetchall()
+                                if rep >= 2 or repeats == 1:
+                                    lat_ms.append((time.perf_counter() - qs) * 1000.0)
+                                got = {r[0] for r in rows}
+                                rep_hits += len(got & set(timed_gt[qi].tolist()))
+                            rep_elapsed = time.perf_counter() - t_start
+                            if rep == 1 and repeats > 1:
+                                continue
+                            total_hits += rep_hits
+                            total_elapsed += rep_elapsed
+                            total_queries += len(timed_q)
+
+                        if st_before is None:
+                            st_before = json.loads(mconn.execute("SELECT calico.pool_statistics()::text").fetchone()[0])
+                            io_before = mconn.execute(
+                                "SELECT COALESCE(idx_blks_read, 0), COALESCE(idx_blks_hit, 0) "
+                                "FROM pg_statio_user_indexes WHERE indexrelname = %s",
+                                (f"{table}_hnsw_idx",),
+                            ).fetchone()
 
                         st_after = json.loads(mconn.execute("SELECT calico.pool_statistics()::text").fetchone()[0])
                         io_after = mconn.execute(
@@ -286,8 +315,8 @@ def run_dataset_bench(dataset, work_root, port, ef_search, build_workers, sweep_
                         idx_reads = (io_after[0] - io_before[0]) if (io_after and io_before) else 0
                         idx_hits = (io_after[1] - io_before[1]) if (io_after and io_before) else 0
 
-                        qps = len(timed_q) / elapsed
-                        recall = hits / (len(timed_q) * 10.0)
+                        qps = total_queries / total_elapsed
+                        recall = total_hits / (total_queries * 10.0)
                         p50 = float(np.percentile(lat_ms, 50))
                         p95 = float(np.percentile(lat_ms, 95))
 
@@ -310,6 +339,9 @@ def run_dataset_bench(dataset, work_root, port, ef_search, build_workers, sweep_
                             "candidates": cands,
                             "cache_hits": chits,
                             "pruned": pruned,
+                            "pruned_t1": pb3,
+                            "pruned_t2": pb2,
+                            "pruned_t34": plo2,
                             "full_verified": fver,
                             "prune_of_hits_pct": round(prune_of_hits, 2),
                             "idx_blks_read": idx_reads,
@@ -346,13 +378,21 @@ def main():
     p.add_argument("--build-workers", type=int, default=16)
     p.add_argument("--port", type=int, default=55499)
     p.add_argument("--work-root", type=Path, default=Path("/tmp/pgvf_df_bench"))
+    p.add_argument("--modes", nargs="+", default=None)
+    p.add_argument("--sweeps", nargs="+", default=None)
+    p.add_argument("--repeats", type=int, default=4)
     p.add_argument("--out", type=Path, default=Path("bench/hnsw/results/dist_filter_modes_full_sweep.json"))
     args = p.parse_args()
+
+    sweep_ratios = DEFAULT_SWEEP_RATIOS
+    if args.sweeps is not None:
+        sweep_ratios = [s for s in DEFAULT_SWEEP_RATIOS if s[0] in args.sweeps]
+    selected_modes = set(args.modes) if args.modes is not None else None
 
     args.work_root.mkdir(parents=True, exist_ok=True)
     all_results = []
     for ds in args.datasets:
-        res = run_dataset_bench(ds, args.work_root, args.port, args.ef_search, args.build_workers, DEFAULT_SWEEP_RATIOS)
+        res = run_dataset_bench(ds, args.work_root, args.port, args.ef_search, args.build_workers, sweep_ratios, selected_modes, repeats=args.repeats)
         all_results.extend(res)
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(all_results, indent=2))
