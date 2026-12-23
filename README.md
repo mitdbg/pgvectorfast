@@ -172,13 +172,14 @@ See the runnable [getting-started example](examples/getting-started.sql) and the
 ## Cite pgvectorfast
 If you are using pgvectorfast, please cite our work as follows
 ```bibtex
-@misc{zhou2026calico,
-  title         = {Making Array-Based Translation Practical for Modern, High-Performance Buffer Management},
-  author        = {Xinjing Zhou and Jinming Hu and Andrew Pavlo and Michael Stonebraker},
-  year          = {2026},
-  eprint        = {2604.00423},
-  archivePrefix = {arXiv},
-  primaryClass  = {cs.DB},
-  url           = {https://arxiv.org/abs/2604.00423}
+@article{zhou2026making,
+  title={Making array-based translation practical for modern, high-performance buffer management},
+  author={Zhou, Xinjing and Hu, Jinming and Pavlo, Andrew and Stonebraker, Michael},
+  journal={Proceedings of the ACM on Management of Data},
+  volume={4},
+  number={6 (SIGMOD},
+  pages={1--28},
+  year={2026},
+  publisher={ACM, New York, NY, USA}
 }
 ```
