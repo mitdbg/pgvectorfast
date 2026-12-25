@@ -28,6 +28,8 @@ class Dataset:
 DATASETS = {
     'sift10m': Dataset('SIFT10M', 10_000_000, 128, 'l2', 0.9336),
     'deep10m': Dataset('DEEP10M', 10_000_000, 96, 'l2', 0.8712),
+    'dpr1m': Dataset('DPR1M', 1_000_000, 768, 'ip', 0.95, queries=5_000),
+    'cohere1m': Dataset('Cohere1M', 1_000_000, 1024, 'cosine', 0.95, queries=5_000),
     'dbpedia': Dataset('DBpedia', 975_000, 1536, 'cosine', 0.95, queries=5_000),
     'dbpedia3072': Dataset('DBpedia-3072', 975_000, 3072, 'cosine', 0.95, queries=5_000, pg_type='halfvec'),
 }

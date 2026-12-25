@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export median-of-three HNSW results and the two README charts."""
+"""Export steady-state (Repeats 1-2) HNSW results and the two README charts."""
 import argparse
 import csv
 import json
@@ -47,8 +47,10 @@ def read_result(path, dataset, store, mode, paging=False):
     repeats = r['repeats']
     assert len(repeats) == 3
     assert {x['queries'] for x in repeats} == {r['query_range'][1] - r['query_range'][0]}
-    recalls = [x['recall_at_10'] for x in repeats]
-    assert max(recalls) - min(recalls) <= .001
+    steady = repeats[1:]
+    recalls = [x['recall_at_10'] for x in steady]
+    assert max(recalls) - min(recalls) <= .001 + 1e-9, (
+        f'repeat recall spread too large: {dataset} {store} {mode}: {recalls}')
     for stats in (r['memory_before'], r['memory_after']):
         assert int(stats['memory.max']) == (16 if mode == 'inmem' else 2) * 1024**3
         assert int(stats['memory.swap.max']) == (16 if paging else 0) * 1024**3
@@ -60,9 +62,9 @@ def read_result(path, dataset, store, mode, paging=False):
     if paging:
         assert int(r['memory_after']['memory.swap.current']) > 0
 
-    row.update({field: statistics.median(x[field] for x in repeats) for field in METRICS})
-    row['qps_min'] = min(x['qps'] for x in repeats)
-    row['qps_max'] = max(x['qps'] for x in repeats)
+    row.update({field: statistics.mean(x[field] for x in steady) for field in METRICS})
+    row['qps_min'] = min(x['qps'] for x in steady)
+    row['qps_max'] = max(x['qps'] for x in steady)
     row['timed_read_bytes'] = r['timed_read_bytes']
     return row
 
@@ -161,9 +163,15 @@ def main():
     for mode, title, budget in [('inmem', 'In-Memory HNSW', '16 GiB RAM'),
                                 ('oom', 'Larger-Than-Memory HNSW', '2 GiB RAM')]:
         fig, ax = new_chart(title, budget)
+        if len(datasets) >= 5:
+            fig.set_size_inches(11.8, 6)
         xpos = np.arange(len(datasets))
         width = .19
-        peak = max(r.get('qps', 0) for r in plotted if r['mode'] == mode)
+        bar_scale = .86 if len(datasets) >= 5 else .92
+        label_fs = 10.5 if len(datasets) >= 5 else 12
+        use_log = (mode == 'oom')
+        peak = max(r.get('qps_max', r.get('qps', 0)) if r['outcome'] == 'ok' else 0
+                   for r in plotted if r['mode'] == mode)
         for j, store in enumerate(CHART_STORES):
             selected = [next(r for r in plotted if r['mode'] == mode
                         and r['dataset'] == ds and r['store'] == store) for ds in datasets]
@@ -171,25 +179,32 @@ def main():
             ranges = [[r['qps'] - r['qps_min'] if r['outcome'] == 'ok' else 0 for r in selected],
                       [r['qps_max'] - r['qps'] if r['outcome'] == 'ok' else 0 for r in selected]]
             xs = xpos + (j-1.5)*width
-            bars = ax.bar(xs, values, width*.92, label=NAMES[store], color=COLORS[j],
+            bars = ax.bar(xs, values, width*bar_scale, label=NAMES[store], color=COLORS[j],
                           yerr=ranges, error_kw={'capsize': 3, 'elinewidth': 1}, zorder=3)
             for x, bar, r in zip(xs, bars, selected):
                 if r['outcome'] == 'ok':
                     label = f"{r['qps']:,.1f}" if mode == 'oom' else f"{r['qps']:,.0f}"
-                    ax.text(x, bar.get_height()+peak*.018, label,
-                            ha='center', va='bottom', fontsize=12)
+                    top = max(bar.get_height(), r['qps_max'])
+                    if use_log:
+                        ax.text(x, top * 1.14, label,
+                                ha='center', va='bottom', fontsize=label_fs)
+                    else:
+                        ax.text(x, top + peak * .018, label,
+                                ha='center', va='bottom', fontsize=label_fs)
                 else:
-                    ax.text(x, peak*.025, 'OOM', ha='center', va='bottom',
-                            color=COLORS[j], weight='bold', fontsize=12)
-        ax.set_ylabel('QPS (median of 3 repeats)')
+                    ax.text(x, 2.2 if use_log else peak*.025, 'OOM', ha='center', va='bottom',
+                            color=COLORS[j], weight='bold', fontsize=label_fs)
+        if use_log:
+            ax.set_yscale('log')
+            ax.set_ylabel('QPS (mean of 2 warm repeats, log scale)')
+            ax.set_ylim(1, peak * 2.2)
+            ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(
+                lambda v, _: f'{int(v):,}' if v >= 1 else ''))
+        else:
+            ax.set_ylabel('QPS (mean of 2 warm repeats)')
+            ax.set_ylim(0, peak*1.18)
         ax.set_xticks(xpos, [DATASETS[dataset].label for dataset in datasets])
-        ax.set_ylim(0, peak*1.18)
         add_legend(ax, 4)
-        if mode == 'oom':
-            note = ('Chroma used NVMe swap with a 16 GiB allowance'
-                    if has_paging else 'OS swap disabled')
-            ax.text(.5, -.24, note, transform=ax.transAxes,
-                    ha='center', va='top', fontsize=12)
         save_chart(fig, a.assets / f'hnsw_{mode}.png')
 
 

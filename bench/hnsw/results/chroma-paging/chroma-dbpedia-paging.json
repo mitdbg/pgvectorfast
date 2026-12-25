@@ -47,82 +47,83 @@
     "CpusetCpus": "2"
   },
   "memory_at_start": {
-    "memory.current": "10862592\n",
-    "memory.peak": "11251712\n",
+    "memory.current": "10842112\n",
+    "memory.peak": "11210752\n",
     "memory.max": "2147483648\n",
     "memory.swap.max": "17179869184\n",
     "memory.swap.current": "0\n",
     "memory.swap.peak": "0\n",
     "memory.swap.events": "high 0\nmax 0\nfail 0\n",
-    "memory.stat": "anon 9601024\nfile 77824\nkernel 864256\nkernel_stack 114688\npagetables 241664\nsec_pagetables 0\npercpu 12648\nsock 0\nvmalloc 12288\nshmem 0\nzswap 0\nzswapped 0\nfile_mapped 0\nfile_dirty 0\nfile_writeback 0\nswapcached 0\nanon_thp 0\nfile_thp 0\nshmem_thp 0\ninactive_anon 0\nactive_anon 9580544\ninactive_file 77824\nactive_file 0\nunevictable 0\nslab_reclaimable 174688\nslab_unreclaimable 279736\nslab 454424\nworkingset_refault_anon 0\nworkingset_refault_file 0\nworkingset_activate_anon 0\nworkingset_activate_file 0\nworkingset_restore_anon 0\nworkingset_restore_file 0\nworkingset_nodereclaim 0\npgscan 0\npgsteal 0\npgscan_kswapd 0\npgscan_direct 0\npgscan_khugepaged 0\npgsteal_kswapd 0\npgsteal_direct 0\npgsteal_khugepaged 0\npgfault 4017\npgmajfault 0\npgrefill 0\npgactivate 0\npgdeactivate 0\npglazyfree 0\npglazyfreed 0\nzswpin 0\nzswpout 0\nzswpwb 0\nthp_fault_alloc 0\nthp_collapse_alloc 0\nthp_swpout 0\nthp_swpout_fallback 0\n",
+    "memory.stat": "anon 9555968\nfile 77824\nkernel 868352\nkernel_stack 114688\npagetables 249856\nsec_pagetables 0\npercpu 12648\nsock 0\nvmalloc 12288\nshmem 0\nzswap 0\nzswapped 0\nfile_mapped 0\nfile_dirty 0\nfile_writeback 0\nswapcached 0\nanon_thp 0\nfile_thp 0\nshmem_thp 0\ninactive_anon 0\nactive_anon 9555968\ninactive_file 77824\nactive_file 0\nunevictable 0\nslab_reclaimable 173640\nslab_unreclaimable 279760\nslab 453400\nworkingset_refault_anon 0\nworkingset_refault_file 0\nworkingset_activate_anon 0\nworkingset_activate_file 0\nworkingset_restore_anon 0\nworkingset_restore_file 0\nworkingset_nodereclaim 0\npgscan 0\npgsteal 0\npgscan_kswapd 0\npgscan_direct 0\npgscan_khugepaged 0\npgsteal_kswapd 0\npgsteal_direct 0\npgsteal_khugepaged 0\npgfault 4018\npgmajfault 0\npgrefill 0\npgactivate 0\npgdeactivate 0\npglazyfree 0\npglazyfreed 0\nzswpin 0\nzswpout 0\nzswpwb 0\nthp_fault_alloc 0\nthp_collapse_alloc 0\nthp_swpout 0\nthp_swpout_fallback 0\n",
     "memory.events": "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\n",
     "memory.pressure": "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
     "io.stat": "259:0 rbytes=102400 wbytes=16384 rios=13 wios=2 dbytes=0 dios=0\n",
-    "cpu.stat": "usage_usec 61488\nuser_usec 50215\nsystem_usec 11272\ncore_sched.force_idle_usec 0\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0\n"
+    "cpu.stat": "usage_usec 81275\nuser_usec 54836\nsystem_usec 26438\ncore_sched.force_idle_usec 0\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0\n"
   },
+  "warmup_queries": 5000,
   "outcome": "ok",
   "repeats": [
     {
       "repeat": 0,
       "queries": 1000,
-      "qps": 5.9186804067587095,
-      "mean_ms": 168.956580061,
-      "median_ms": 171.0005095,
-      "p95_ms": 255.00865305,
-      "p99_ms": 283.86745281000003,
-      "recall_at_10": 0.9442,
-      "fingerprint": "05fb2a145d153cf1ad9bbfa03db1e05ad77b97380f8528bc586504337a412ccc"
+      "qps": 5.050126013297122,
+      "mean_ms": 198.01486089000002,
+      "median_ms": 200.6321845,
+      "p95_ms": 294.93821695,
+      "p99_ms": 320.29040174,
+      "recall_at_10": 0.9469,
+      "fingerprint": "c7134a621deb00a4e9e12331a0164c29f398b2e5196f9866837125d089618d62"
     },
     {
       "repeat": 1,
       "queries": 1000,
-      "qps": 6.007040944117763,
-      "mean_ms": 166.47131413000002,
-      "median_ms": 169.42776750000002,
-      "p95_ms": 248.14244159999998,
-      "p99_ms": 275.02165806,
-      "recall_at_10": 0.9442,
-      "fingerprint": "05fb2a145d153cf1ad9bbfa03db1e05ad77b97380f8528bc586504337a412ccc"
+      "qps": 5.0710335674611295,
+      "mean_ms": 197.198458006,
+      "median_ms": 198.3526525,
+      "p95_ms": 292.5625275,
+      "p99_ms": 328.54785515,
+      "recall_at_10": 0.9469,
+      "fingerprint": "c7134a621deb00a4e9e12331a0164c29f398b2e5196f9866837125d089618d62"
     },
     {
       "repeat": 2,
       "queries": 1000,
-      "qps": 6.120984553949242,
-      "mean_ms": 163.372410302,
-      "median_ms": 163.901256,
-      "p95_ms": 244.64920285,
-      "p99_ms": 271.73034633000003,
-      "recall_at_10": 0.9442,
-      "fingerprint": "05fb2a145d153cf1ad9bbfa03db1e05ad77b97380f8528bc586504337a412ccc"
+      "qps": 5.098476804648391,
+      "mean_ms": 196.13701078100001,
+      "median_ms": 198.969894,
+      "p95_ms": 295.1150033,
+      "p99_ms": 328.57408427999997,
+      "recall_at_10": 0.9469,
+      "fingerprint": "c7134a621deb00a4e9e12331a0164c29f398b2e5196f9866837125d089618d62"
     }
   ],
   "memory_before": {
-    "memory.current": "2147368960\n",
+    "memory.current": "2147344384\n",
     "memory.peak": "2147520512\n",
     "memory.max": "2147483648\n",
     "memory.swap.max": "17179869184\n",
-    "memory.swap.current": "4912574464\n",
-    "memory.swap.peak": "4999315456\n",
+    "memory.swap.current": "4886294528\n",
+    "memory.swap.peak": "4981428224\n",
     "memory.swap.events": "high 0\nmax 0\nfail 0\n",
-    "memory.stat": "anon 1537163264\nfile 0\nkernel 27676672\nkernel_stack 147456\npagetables 12877824\nsec_pagetables 0\npercpu 12648\nsock 4096\nvmalloc 12288\nshmem 0\nzswap 0\nzswapped 0\nfile_mapped 0\nfile_dirty 0\nfile_writeback 0\nswapcached 582524928\nanon_thp 0\nfile_thp 0\nshmem_thp 0\ninactive_anon 1525727232\nactive_anon 593920000\ninactive_file 0\nactive_file 0\nunevictable 0\nslab_reclaimable 14289192\nslab_unreclaimable 309656\nslab 14598848\nworkingset_refault_anon 6942115\nworkingset_refault_file 1713\nworkingset_activate_anon 441394\nworkingset_activate_file 1505\nworkingset_restore_anon 441394\nworkingset_restore_file 5\nworkingset_nodereclaim 0\npgscan 17681151\npgsteal 9507367\npgscan_kswapd 0\npgscan_direct 17681151\npgscan_khugepaged 0\npgsteal_kswapd 0\npgsteal_direct 9507367\npgsteal_khugepaged 0\npgfault 6345427\npgmajfault 2853380\npgrefill 695347\npgactivate 1571494\npgdeactivate 0\npglazyfree 0\npglazyfreed 0\nzswpin 0\nzswpout 0\nzswpwb 0\nthp_fault_alloc 0\nthp_collapse_alloc 0\nthp_swpout 0\nthp_swpout_fallback 0\n",
-    "memory.events": "low 0\nhigh 0\nmax 124686\noom 0\noom_kill 0\noom_group_kill 0\n",
-    "memory.pressure": "some avg10=16.81 avg60=15.20 avg300=7.62 total=34213523\nfull avg10=16.81 avg60=15.20 avg300=7.62 total=34213068\n",
-    "io.stat": "259:0 rbytes=34612301824 wbytes=24130383872 rios=6993866 wios=5891205 dbytes=0 dios=0\n",
-    "cpu.stat": "usage_usec 52958813\nuser_usec 4603690\nsystem_usec 48355123\ncore_sched.force_idle_usec 0\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0\n"
+    "memory.stat": "anon 1563463680\nfile 0\nkernel 23523328\nkernel_stack 147456\npagetables 12886016\nsec_pagetables 0\npercpu 12648\nsock 4096\nvmalloc 12288\nshmem 0\nzswap 0\nzswapped 0\nfile_mapped 0\nfile_dirty 0\nfile_writeback 0\nswapcached 560353280\nanon_thp 0\nfile_thp 0\nshmem_thp 0\ninactive_anon 1325920256\nactive_anon 797892608\ninactive_file 0\nactive_file 0\nunevictable 0\nslab_reclaimable 10130064\nslab_unreclaimable 310088\nslab 10440152\nworkingset_refault_anon 23275782\nworkingset_refault_file 4668\nworkingset_activate_anon 2203651\nworkingset_activate_file 4453\nworkingset_restore_anon 2203651\nworkingset_restore_file 0\nworkingset_nodereclaim 6912\npgscan 46402243\npgsteal 25842956\npgscan_kswapd 0\npgscan_direct 46402243\npgscan_khugepaged 0\npgsteal_kswapd 0\npgsteal_direct 25842956\npgsteal_khugepaged 0\npgfault 17425007\npgmajfault 7853548\npgrefill 4023708\npgactivate 4595641\npgdeactivate 0\npglazyfree 0\npglazyfreed 0\nzswpin 0\nzswpout 0\nzswpwb 0\nthp_fault_alloc 0\nthp_collapse_alloc 0\nthp_swpout 0\nthp_swpout_fallback 0\n",
+    "memory.events": "low 0\nhigh 0\nmax 349068\noom 0\noom_kill 0\noom_group_kill 0\n",
+    "memory.pressure": "some avg10=15.68 avg60=15.89 avg300=15.47 total=176371390\nfull avg10=15.68 avg60=15.89 avg300=15.47 total=176369223\n",
+    "io.stat": "259:0 rbytes=101526949888 wbytes=69422223360 rios=23325278 wios=16948783 dbytes=0 dios=0\n",
+    "cpu.stat": "usage_usec 325853958\nuser_usec 34113494\nsystem_usec 291740463\ncore_sched.force_idle_usec 0\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0\n"
   },
   "memory_after": {
-    "memory.current": "2147368960\n",
+    "memory.current": "2147274752\n",
     "memory.peak": "2147520512\n",
     "memory.max": "2147483648\n",
     "memory.swap.max": "17179869184\n",
-    "memory.swap.current": "4924100608\n",
-    "memory.swap.peak": "5004275712\n",
+    "memory.swap.current": "4896907264\n",
+    "memory.swap.peak": "4981428224\n",
     "memory.swap.events": "high 0\nmax 0\nfail 0\n",
-    "memory.stat": "anon 1525678080\nfile 0\nkernel 27676672\nkernel_stack 147456\npagetables 12877824\nsec_pagetables 0\npercpu 12648\nsock 4096\nvmalloc 12288\nshmem 0\nzswap 0\nzswapped 0\nfile_mapped 0\nfile_dirty 0\nfile_writeback 0\nswapcached 594010112\nanon_thp 0\nfile_thp 0\nshmem_thp 0\ninactive_anon 334786560\nactive_anon 1784881152\ninactive_file 0\nactive_file 0\nunevictable 0\nslab_reclaimable 14289192\nslab_unreclaimable 309656\nslab 14598848\nworkingset_refault_anon 19106043\nworkingset_refault_file 3685\nworkingset_activate_anon 1849137\nworkingset_activate_file 3438\nworkingset_restore_anon 1849137\nworkingset_restore_file 5\nworkingset_nodereclaim 0\npgscan 38699327\npgsteal 21734326\npgscan_kswapd 0\npgscan_direct 38699327\npgscan_khugepaged 0\npgsteal_kswapd 0\npgsteal_direct 21734326\npgsteal_khugepaged 0\npgfault 14648196\npgmajfault 6587369\npgrefill 3048211\npgactivate 3774306\npgdeactivate 0\npglazyfree 0\npglazyfreed 0\nzswpin 0\nzswpout 0\nzswpwb 0\nthp_fault_alloc 0\nthp_collapse_alloc 0\nthp_swpout 0\nthp_swpout_fallback 0\n",
-    "memory.events": "low 0\nhigh 0\nmax 288604\noom 0\noom_kill 0\noom_group_kill 0\n",
-    "memory.pressure": "some avg10=16.95 avg60=14.47 avg300=13.28 total=111803468\nfull avg10=16.95 avg60=14.47 avg300=13.28 total=111802304\n",
-    "io.stat": "259:0 rbytes=84693909504 wbytes=58102132736 rios=19219835 wios=14185089 dbytes=0 dios=0\n",
-    "cpu.stat": "usage_usec 137416847\nuser_usec 14519499\nsystem_usec 122897347\ncore_sched.force_idle_usec 0\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0\n"
+    "memory.stat": "anon 1552912384\nfile 16384\nkernel 23523328\nkernel_stack 147456\npagetables 12886016\nsec_pagetables 0\npercpu 12648\nsock 4096\nvmalloc 12288\nshmem 0\nzswap 0\nzswapped 0\nfile_mapped 0\nfile_dirty 0\nfile_writeback 0\nswapcached 570818560\nanon_thp 0\nfile_thp 0\nshmem_thp 0\ninactive_anon 901382144\nactive_anon 1222320128\ninactive_file 16384\nactive_file 0\nunevictable 0\nslab_reclaimable 10130064\nslab_unreclaimable 310088\nslab 10440152\nworkingset_refault_anon 35534747\nworkingset_refault_file 6756\nworkingset_activate_anon 3530739\nworkingset_activate_file 6530\nworkingset_restore_anon 3530739\nworkingset_restore_file 0\nworkingset_nodereclaim 6912\npgscan 67849446\npgsteal 38104034\npgscan_kswapd 0\npgscan_direct 67849446\npgscan_khugepaged 0\npgsteal_kswapd 0\npgsteal_direct 38104034\npgsteal_khugepaged 0\npgfault 25741764\npgmajfault 11603091\npgrefill 6474614\npgactivate 6911181\npgdeactivate 0\npglazyfree 0\npglazyfreed 0\nzswpin 0\nzswpout 0\nzswpwb 0\nthp_fault_alloc 0\nthp_collapse_alloc 0\nthp_swpout 0\nthp_swpout_fallback 0\n",
+    "memory.events": "low 0\nhigh 0\nmax 515910\noom 0\noom_kill 0\noom_group_kill 0\n",
+    "memory.pressure": "some avg10=14.65 avg60=15.26 avg300=15.69 total=273889639\nfull avg10=14.65 avg60=15.26 avg300=15.69 total=273886081\n",
+    "io.stat": "259:0 rbytes=151748218880 wbytes=103450124288 rios=35585286 wios=25256376 dbytes=0 dios=0\n",
+    "cpu.stat": "usage_usec 495270885\nuser_usec 53243307\nsystem_usec 442027578\ncore_sched.force_idle_usec 0\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0\n"
   },
-  "timed_read_bytes": 50081607680
+  "timed_read_bytes": 50221268992
 }

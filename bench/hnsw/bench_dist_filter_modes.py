@@ -8,6 +8,7 @@ and per-dataset memory sweeps (~15% OOM, ~35% OOM, and In-Memory).
 import argparse
 import getpass
 import json
+import os
 import shutil
 import struct
 import subprocess
@@ -18,27 +19,32 @@ import h5py
 import numpy as np
 import psycopg
 
-PG_BIN = Path("/tmp/pgvf_work/pg18/bin")
+_DEFAULT_PG_BIN = "/tmp/pg-calico-work/install18/bin"
+if not Path(_DEFAULT_PG_BIN).exists():
+    _DEFAULT_PG_BIN = "/mnt/dbfork-xfs/backups/tmp-cleanup-2026-11-18-b9I0h0Uc/pg-calico-work/install18/bin"
+PG_BIN = Path(os.environ.get("PG_BIN", _DEFAULT_PG_BIN))
 BENCH_ROOT = Path("/mnt/dbfork-xfs/pgvector_bench")
 
 MODES = [
-    ("no_filter", False, "bitplane", None),
-    ("bitplane", True, "bitplane", None),
-    ("rabitq", True, "rabitq", None),
-    ("rabitq_ssd", True, "rabitq_ssd", None),
-    ("exrabitq_2b", True, "exrabitq_2b", None),
-    ("exrabitq_4b", True, "exrabitq_4b", None),
-    ("spectral_split", True, "spectral_split", 2),
-    ("spectral_t1", True, "spectral_split", 1),
-    ("spectral_t2", True, "spectral_split", 2),
-    ("spectral_t3", True, "spectral_split", 3),
-    ("spectral_t4", True, "spectral_split", 4),
+    ("no_filter", False, "bitplane", None, False),
+    ("bitplane", True, "bitplane", None, False),
+    ("rabitq", True, "rabitq", None, False),
+    ("rabitq_ssd", True, "rabitq_ssd", None, False),
+    ("exrabitq_2b", True, "exrabitq_2b", None, False),
+    ("exrabitq_4b", True, "exrabitq_4b", None, False),
+    ("morphcache_df", True, "morphcache", 2, False),
+    ("morphcache", True, "morphcache", 2, True),
+    ("morphcache_t1", True, "morphcache", 1, False),
+    ("morphcache_t2", True, "morphcache", 2, False),
+    ("morphcache_t3", True, "morphcache", 3, False),
+    ("morphcache_t4", True, "morphcache", 4, False),
 ]
 
 # Memory sweeps expressed as fractions of the built HNSW index size:
 #   oom_tight (~15% index), oom_mid (~35% index), inmem (~130% index)
 DEFAULT_SWEEP_RATIOS = [
     ("oom_15pct", 0.15),
+    ("oom_25pct", 0.25),
     ("oom_35pct", 0.35),
     ("inmem",     1.30),
 ]
@@ -126,7 +132,7 @@ def write_conf(data_dir, socket_dir, port, shared_buffers, cache_mb, build_worke
             f"port={port}\n"
             f"shared_buffers='{shared_buffers}'\n"
             f"shared_preload_libraries='vectorfast'\n"
-            f"hnsw.dist_filter_cache_mb={cache_mb}\n"
+            f"hnsw.morph_cache_size={cache_mb}\n"
             f"autovacuum=off\njit=off\n"
             f"max_worker_processes={max(8, build_workers)}\n"
             f"max_parallel_maintenance_workers={build_workers}\n"
@@ -136,12 +142,12 @@ def write_conf(data_dir, socket_dir, port, shared_buffers, cache_mb, build_worke
             f.write("io_method='io_uring'\ndebug_io_direct='data'\n")
 
 
-def start_pg(data_dir, socket_dir, port, shared_buffers, cache_mb, build_workers=16, direct_io=True):
+def start_pg(data_dir, socket_dir, port, shared_buffers, cache_mb, build_workers=16, direct_io=True, pin_cpus=None):
     write_conf(data_dir, socket_dir, port, shared_buffers, cache_mb, build_workers, direct_io)
-    subprocess.run(
-        [str(PG_BIN / "pg_ctl"), "-D", str(data_dir), "-l", str(data_dir.parent / (data_dir.name + ".log")), "-w", "start"],
-        check=True, stdout=subprocess.DEVNULL
-    )
+    cmd = [str(PG_BIN / "pg_ctl"), "-D", str(data_dir), "-l", str(data_dir.parent / (data_dir.name + ".log")), "-w", "start"]
+    if pin_cpus:
+        cmd = ["taskset", "-c", pin_cpus] + cmd
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
 
 
 def stop_pg(data_dir):
@@ -174,7 +180,7 @@ def copy_binary_batches(conn, table, train, pg_type, batch_size=2000):
         cp.write(struct.pack(">h", -1))
 
 
-def run_dataset_bench(dataset, work_root, port, ef_search, build_workers, sweep_ratios, selected_modes=None, repeats=4):
+def run_dataset_bench(dataset, work_root, port, ef_search, build_workers, sweep_ratios, selected_modes=None, repeats=4, cache_ratio=0.25, pin_pg_cpu=None, pin_client_cpu=None, pin_build_cpus=None):
     n_warmup, n_timed = QUERY_COUNTS[dataset]
     train, test, gt, metric, pg_type = load_dataset(dataset, n_warmup + n_timed)
     n_base, dim = train.shape
@@ -200,7 +206,7 @@ def run_dataset_bench(dataset, work_root, port, ef_search, build_workers, sweep_
     results = []
     try:
         # Phase 1: Build table & HNSW index once with large build memory (no direct I/O needed for build)
-        start_pg(data_dir, socket_dir, port, "4GB", 0, build_workers=build_workers, direct_io=False)
+        start_pg(data_dir, socket_dir, port, "4GB", 0, build_workers=build_workers, direct_io=False, pin_cpus=pin_build_cpus)
         with psycopg.connect(host=str(socket_dir), port=port, user=getpass.getuser(),
                              dbname="postgres", autocommit=True) as conn:
             conn.execute("CREATE EXTENSION vectorfast")
@@ -229,29 +235,38 @@ def run_dataset_bench(dataset, work_root, port, ef_search, build_workers, sweep_
         timed_gt = gt[n_warmup : n_warmup + n_timed]
         sql = f"SELECT id FROM {table} ORDER BY emb {op} %s::{pg_type}({dim}) LIMIT 10"
 
+        if pin_client_cpu is not None:
+            os.sched_setaffinity(0, {pin_client_cpu})
+        pg_pin_str = str(pin_pg_cpu) if pin_pg_cpu is not None else None
+
         # Phase 2: Sweep memory configurations proportionally to actual index_mb with Direct I/O
         for sweep_label, ratio in sweep_ratios:
             sb_mb = max(16, int(round(index_mb * ratio)))
-            df_mb = max(8, int(round(sb_mb * 0.25)))
-            print(f"  -- Sweep {sweep_label} ({ratio*100:.0f}% of {index_mb}MB idx): shared_buffers={sb_mb}MB dist_filter_cache={df_mb}MB (Direct I/O) --", flush=True)
-            start_pg(data_dir, socket_dir, port, f"{sb_mb}MB", df_mb, build_workers=4, direct_io=True)
+            df_mb = max(8, int(round(sb_mb * cache_ratio)))
+            pin_note = f" pin_pg=cpu{pin_pg_cpu} pin_cli=cpu{pin_client_cpu}" if pin_pg_cpu is not None else ""
+            print(f"  -- Sweep {sweep_label} ({ratio*100:.0f}% of {index_mb}MB idx): shared_buffers={sb_mb}MB dist_filter_cache={df_mb}MB (Direct I/O{pin_note}) --", flush=True)
+            start_pg(data_dir, socket_dir, port, f"{sb_mb}MB", df_mb, build_workers=4, direct_io=True, pin_cpus=pg_pin_str)
             try:
                 with psycopg.connect(host=str(socket_dir), port=port, user=getpass.getuser(),
                                      dbname="postgres", autocommit=True) as aconn:
                     if aconn.execute("SELECT calico.status()").fetchone()[0] != "calico":
                         aconn.execute("CALL calico.activate(30000)")
                     assert aconn.execute("SELECT calico.status()").fetchone()[0] == "calico"
-                for mode_label, enable_df, df_mode, sp_tiers in MODES:
+                for mode_label, enable_df, df_mode, sp_tiers, enable_rb in MODES:
                     if selected_modes is not None and mode_label not in selected_modes:
                         continue
                     with psycopg.connect(host=str(socket_dir), port=port, user=getpass.getuser(),
                                          dbname="postgres", autocommit=True) as mconn:
+                        if pin_pg_cpu is not None:
+                            bpid = mconn.execute("SELECT pg_backend_pid()").fetchone()[0]
+                            os.sched_setaffinity(bpid, {pin_pg_cpu})
                         mconn.execute("SET enable_seqscan = off")
                         mconn.execute(f"SET hnsw.ef_search = {ef_search}")
                         mconn.execute(f"SET hnsw.enable_dist_filter = {'on' if enable_df else 'off'}")
+                        mconn.execute(f"SET hnsw.enable_morphcache = {'on' if enable_rb else 'off'}")
                         mconn.execute(f"SET hnsw.dist_filter_mode = '{df_mode}'")
                         if sp_tiers is not None:
-                            mconn.execute(f"SET hnsw.spectral_max_tiers = {sp_tiers}")
+                            mconn.execute(f"SET hnsw.morphcache_max_tiers = {sp_tiers}")
 
                         for qv in warmup_q:
                             mconn.execute(sql, (qv,)).fetchall()
@@ -262,14 +277,20 @@ def run_dataset_bench(dataset, work_root, port, ef_search, build_workers, sweep_
                         total_queries = 0
                         st_before = None
                         io_before = None
+                        pgio_before = None
                         for rep in range(1, repeats + 1):
-                            if rep == 2:
-                                st_before = json.loads(mconn.execute("SELECT calico.pool_statistics()::text").fetchone()[0])
-                                io_before = mconn.execute(
-                                    "SELECT COALESCE(idx_blks_read, 0), COALESCE(idx_blks_hit, 0) "
-                                    "FROM pg_statio_user_indexes WHERE indexrelname = %s",
-                                    (f"{table}_hnsw_idx",),
-                                ).fetchone()
+                            if rep == 2 or repeats == 1:
+                                if st_before is None:
+                                    st_before = json.loads(mconn.execute("SELECT calico.pool_statistics()::text").fetchone()[0])
+                                    io_before = mconn.execute(
+                                        "SELECT COALESCE(idx_blks_read, 0), COALESCE(idx_blks_hit, 0) "
+                                        "FROM pg_statio_user_indexes WHERE indexrelname = %s",
+                                        (f"{table}_hnsw_idx",),
+                                    ).fetchone()
+                                    pgio_before = mconn.execute(
+                                        "SELECT COALESCE(SUM(reads), 0) FROM pg_stat_io "
+                                        "WHERE backend_type = 'client backend' AND object = 'relation' AND context = 'normal'"
+                                    ).fetchone()[0]
 
                             rep_hits = 0
                             t_start = time.perf_counter()
@@ -287,20 +308,16 @@ def run_dataset_bench(dataset, work_root, port, ef_search, build_workers, sweep_
                             total_elapsed += rep_elapsed
                             total_queries += len(timed_q)
 
-                        if st_before is None:
-                            st_before = json.loads(mconn.execute("SELECT calico.pool_statistics()::text").fetchone()[0])
-                            io_before = mconn.execute(
-                                "SELECT COALESCE(idx_blks_read, 0), COALESCE(idx_blks_hit, 0) "
-                                "FROM pg_statio_user_indexes WHERE indexrelname = %s",
-                                (f"{table}_hnsw_idx",),
-                            ).fetchone()
-
                         st_after = json.loads(mconn.execute("SELECT calico.pool_statistics()::text").fetchone()[0])
                         io_after = mconn.execute(
                             "SELECT COALESCE(idx_blks_read, 0), COALESCE(idx_blks_hit, 0) "
                             "FROM pg_statio_user_indexes WHERE indexrelname = %s",
                             (f"{table}_hnsw_idx",),
                         ).fetchone()
+                        pgio_after = mconn.execute(
+                            "SELECT COALESCE(SUM(reads), 0) FROM pg_stat_io "
+                            "WHERE backend_type = 'client backend' AND object = 'relation' AND context = 'normal'"
+                        ).fetchone()[0]
 
                         df_b = st_after.get("dist_filter", {})
                         df_a = st_before.get("dist_filter", {})
@@ -312,8 +329,33 @@ def run_dataset_bench(dataset, work_root, port, ef_search, build_workers, sweep_
                         fver = df_b.get("full_verified", 0) - df_a.get("full_verified", 0)
                         pruned = pb3 + pb2 + plo2
                         prune_of_hits = (100.0 * pruned / chits) if chits > 0 else 0.0
+
+                        rb_b = st_after.get("morphcache", {})
+                        rb_a = st_before.get("morphcache", {})
+                        rb_cprobes = rb_b.get("code_probes", 0) - rb_a.get("code_probes", 0)
+                        rb_chits = rb_b.get("code_hits", 0) - rb_a.get("code_hits", 0)
+                        rb_aprobes = rb_b.get("adj_probes", 0) - rb_a.get("adj_probes", 0)
+                        rb_ahits = rb_b.get("adj_hits", 0) - rb_a.get("adj_hits", 0)
+                        rb_tmiss = rb_b.get("trav_misses", 0) - rb_a.get("trav_misses", 0)
+                        rb_pver = rb_b.get("pivot_verified", 0) - rb_a.get("pivot_verified", 0)
+                        rb_rver = rb_b.get("rerank_verified", 0) - rb_a.get("rerank_verified", 0)
+                        rb_l2ev = rb_b.get("l2_evals", 0) - rb_a.get("l2_evals", 0)
+                        rb_l2pr = rb_b.get("l2_promotions", 0) - rb_a.get("l2_promotions", 0)
+                        rb_subev = rb_b.get("subbit_evals", 0) - rb_a.get("subbit_evals", 0)
+                        rb_tpr = rb_b.get("tier_promotions", 0) - rb_a.get("tier_promotions", 0)
+                        rb_resc = rb_b.get("rescues", 0) - rb_a.get("rescues", 0)
+                        rb_demo = rb_b.get("demotions", 0) - rb_a.get("demotions", 0)
+                        rb_devict = rb_b.get("dir_evictions", 0) - rb_a.get("dir_evictions", 0)
+                        rb_zre = rb_b.get("zero_reencode_reuses", 0) - rb_a.get("zero_reencode_reuses", 0)
+                        rb_target_tier = rb_b.get("target_tier", -1)
+                        rb_max_feasible_tier = rb_b.get("max_feasible_tier", rb_target_tier)
+                        rb_avg_adj_bytes = rb_b.get("avg_adj_bytes", 0)
+                        rb_ewma_adj_hit_pct = rb_b.get("ewma_adj_hit_pct", 0.0)
+
                         idx_reads = (io_after[0] - io_before[0]) if (io_after and io_before) else 0
                         idx_hits = (io_after[1] - io_before[1]) if (io_after and io_before) else 0
+                        pgio_reads = int(pgio_after - pgio_before) if (pgio_after is not None and pgio_before is not None) else 0
+                        io_per_q = round(pgio_reads / max(1, total_queries), 1)
 
                         qps = total_queries / total_elapsed
                         recall = total_hits / (total_queries * 10.0)
@@ -346,16 +388,51 @@ def run_dataset_bench(dataset, work_root, port, ef_search, build_workers, sweep_
                             "prune_of_hits_pct": round(prune_of_hits, 2),
                             "idx_blks_read": idx_reads,
                             "idx_blks_hit": idx_hits,
+                            "pg_stat_io_reads": pgio_reads,
+                            "io_reads_per_q": io_per_q,
+                            "rb_code_hit_pct": round(100.0 * rb_chits / rb_cprobes, 2) if rb_cprobes > 0 else 0.0,
+                            "rb_adj_hit_pct": round(100.0 * rb_ahits / rb_aprobes, 2) if rb_aprobes > 0 else 0.0,
+                            "rb_trav_misses": rb_tmiss,
+                            "rb_pivot_verified": rb_pver,
+                            "rb_rerank_verified": rb_rver,
+                            "rb_l2_evals": rb_l2ev,
+                            "rb_l2_promotions": rb_l2pr,
+                            "rb_subbit_evals": rb_subev,
+                            "rb_subbit_pct": round(100.0 * rb_subev / rb_chits, 2) if rb_chits > 0 else 0.0,
+                            "rb_tier_promotions": rb_tpr,
+                            "rb_rescues": rb_resc,
+                            "rb_demotions": rb_demo,
+                            "rb_dir_evictions": rb_devict,
+                            "rb_zero_reencode_reuses": rb_zre,
+                            "rb_target_tier": rb_target_tier,
+                            "rb_max_feasible_tier": rb_max_feasible_tier,
+                            "rb_avg_adj_bytes": rb_avg_adj_bytes,
+                            "rb_ewma_adj_hit_pct": rb_ewma_adj_hit_pct,
                         }
                         results.append(row)
-                        print(
-                            f"    {mode_label:15s} | QPS={qps:7.1f} p50={p50:6.2f}ms p95={p95:6.2f}ms "
-                            f"R@10={recall:.4f} | prune={prune_of_hits:5.1f}% ver={fver:7d} blks_rd={idx_reads}",
-                            flush=True,
-                        )
+                        if enable_rb:
+                            ch_pct = row["rb_code_hit_pct"]
+                            ah_pct = row["rb_adj_hit_pct"]
+                            sb_pct = row["rb_subbit_pct"]
+                            tot_ver = rb_tmiss + rb_pver + rb_rver
+                            print(
+                                f"    {mode_label:15s} | QPS={qps:7.1f} p50={p50:6.2f}ms p95={p95:6.2f}ms "
+                                f"R@10={recall:.4f} | ch={ch_pct:5.1f}% ah={ah_pct:5.1f}% sub={sb_pct:4.1f}% "
+                                f"ver={tot_ver:7d} io/q={io_per_q:5.1f} t={rb_target_tier}/{rb_max_feasible_tier} zr={rb_zre}",
+                                flush=True,
+                            )
+                        else:
+                            print(
+                                f"    {mode_label:15s} | QPS={qps:7.1f} p50={p50:6.2f}ms p95={p95:6.2f}ms "
+                                f"R@10={recall:.4f} | prune={prune_of_hits:5.1f}% ver={fver:7d} "
+                                f"io/q={io_per_q:5.1f}",
+                                flush=True,
+                            )
             finally:
                 stop_pg(data_dir)
     finally:
+        if pin_client_cpu is not None:
+            os.sched_setaffinity(0, set(range(os.cpu_count() or 32)))
         stop_pg(data_dir)
         if data_dir.exists():
             shutil.rmtree(data_dir)
@@ -381,6 +458,10 @@ def main():
     p.add_argument("--modes", nargs="+", default=None)
     p.add_argument("--sweeps", nargs="+", default=None)
     p.add_argument("--repeats", type=int, default=4)
+    p.add_argument("--cache-ratio", type=float, default=0.25)
+    p.add_argument("--pin-pg-cpu", type=int, default=8)
+    p.add_argument("--pin-client-cpu", type=int, default=4)
+    p.add_argument("--pin-build-cpus", type=str, default="16-23")
     p.add_argument("--out", type=Path, default=Path("bench/hnsw/results/dist_filter_modes_full_sweep.json"))
     args = p.parse_args()
 
@@ -392,7 +473,12 @@ def main():
     args.work_root.mkdir(parents=True, exist_ok=True)
     all_results = []
     for ds in args.datasets:
-        res = run_dataset_bench(ds, args.work_root, args.port, args.ef_search, args.build_workers, sweep_ratios, selected_modes, repeats=args.repeats)
+        res = run_dataset_bench(
+            ds, args.work_root, args.port, args.ef_search, args.build_workers,
+            sweep_ratios, selected_modes, repeats=args.repeats, cache_ratio=args.cache_ratio,
+            pin_pg_cpu=args.pin_pg_cpu, pin_client_cpu=args.pin_client_cpu,
+            pin_build_cpus=args.pin_build_cpus,
+        )
         all_results.extend(res)
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(all_results, indent=2))

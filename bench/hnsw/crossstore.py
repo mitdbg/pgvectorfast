@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Recall-calibrated, single-client HNSW comparison on SIFT, DEEP, and DBpedia.
+"""Recall-calibrated, single-client HNSW comparison on SIFT, DEEP, DPR, Cohere, and DBpedia.
 
 Builds may use several cores; queries use one fixed server core and one client
 core. Docker limits include anonymous memory AND file cache. Swap is disabled
@@ -55,6 +55,19 @@ def inputs(root, dataset):
         with p.open('rb') as f:
             n, d = struct.unpack('<II', f.read(8))
             gt = np.fromfile(f, dtype='<i4').reshape(n, d)[:, :10]
+    elif dataset in ('dpr1m', 'cohere1m', 'laion1m'):
+        p = root / f'diskann_dfr_bench/data/{dataset}_query.fbin'
+        with p.open('rb') as f:
+            n, d = struct.unpack('<II', f.read(8))
+            q = np.fromfile(f, dtype='<f4').reshape(n, d)
+        p = root / f'diskann_dfr_bench/data/{dataset}_gt.ibin'
+        with p.open('rb') as f:
+            n, d = struct.unpack('<II', f.read(8))
+            gt = np.fromfile(f, dtype='<i4').reshape(n, d)[:, :10].astype(np.int64)
+        spec = DATASETS[dataset]
+        assert q.shape == (spec.queries, spec.dimensions)
+        assert gt.shape == (len(q), 10)
+        assert np.all((gt >= 0) & (gt < spec.count))
     else:
         sub = 'dbpedia_3072_1M_data' if dataset == 'dbpedia3072' else 'dbpedia_openai_1M_data'
         with (root / f'{sub}/tests.jsonl').open() as f:
@@ -80,6 +93,14 @@ def batches(root, dataset, count, size, start=0):
         a = np.memmap(p, dtype='<f4', mode='r', offset=8, shape=(n, d))
         for i in range(start, count, size):
             yield i, np.asarray(a[i:min(i + size, count)])
+    elif dataset in ('dpr1m', 'cohere1m', 'laion1m'):
+        p = root / f'diskann_dfr_bench/data/{dataset}_base.fbin'
+        with p.open('rb') as f:
+            n, d = struct.unpack('<II', f.read(8))
+        assert n >= count and d == DATASETS[dataset].dimensions
+        a = np.memmap(p, dtype='<f4', mode='r', offset=8, shape=(n, d))
+        for i in range(start, count, size):
+            yield i, np.asarray(a[i:min(i + size, count)])
     else:
         sub = 'dbpedia_3072_1M_data' if dataset == 'dbpedia3072' else 'dbpedia_openai_1M_data'
         vectors = np.load(root / f'{sub}/vectors.npy', mmap_mode='r')
@@ -101,7 +122,7 @@ class Store:
         self.col = None
         self.ef = None
         self.swap_bytes = 0
-        offset = {'deep10m': 10, 'dbpedia': 20}.get(args.dataset, 0)
+        offset = {'deep10m': 10, 'dbpedia': 20, 'dpr1m': 30, 'cohere1m': 40}.get(args.dataset, 0)
         self.http_port = 8800 + offset if args.store == 'chroma' else 8643 + offset
         self.grpc_port = 8644 + offset
 
@@ -123,13 +144,18 @@ class Store:
         return json.loads(r.stdout)[0] if r.returncode == 0 else None
 
     def stop(self):
+        if self.client is not None and hasattr(self.client, 'close'):
+            try:
+                self.client.close()
+            except Exception:
+                pass
+        self.client = None
+        self.col = None
         state = self.state()
         if state:
             assert state['Config']['Labels'].get('pgvf.benchmark') == 'crossstore'
             shell('docker', 'stop', '-t', '30', self.name, check=False)
             shell('docker', 'rm', self.name)
-        self.client = None
-        self.col = None
 
     def memory_swap_limit(self, memory, build=False):
         if build or not self.swap_bytes:
@@ -211,9 +237,10 @@ class Store:
         else:
             from qdrant_client import models as m
             if not self.client.collection_exists(self.collection):
+                qdrant_dist = {'cosine': m.Distance.COSINE, 'l2': m.Distance.EUCLID, 'ip': m.Distance.DOT}[spec.distance]
                 self.client.create_collection(self.collection,
                     vectors_config=m.VectorParams(size=dim,
-                        distance=m.Distance.COSINE if spec.distance == 'cosine' else m.Distance.EUCLID,
+                        distance=qdrant_dist,
                         memory=m.Memory.CACHED), shard_number=1,
                     hnsw_config=m.HnswConfigDiff(m=16, ef_construct=64,
                         memory=m.Memory.CACHED, max_indexing_threads=6),
@@ -442,11 +469,12 @@ class Store:
             if mode == 'paging':
                 assert int(result['memory_at_start']['memory.max']) == 2 * 1024**3
                 assert int(result['memory_at_start']['memory.swap.max']) == self.swap_bytes
-            warmup = spec.warmup_queries
+            warmup = spec.queries if mode in ('oom', 'paging') else spec.warmup_queries
+            result['warmup_queries'] = warmup
             print(f'warming {self.a.store} {self.a.dataset} {mode}: 0/{warmup}', flush=True)
             for i, q in enumerate(queries[:warmup]):
                 self.query(q)
-                if (i + 1) % 100 == 0:
+                if (i + 1) % 500 == 0 or (i + 1) == warmup:
                     print(f'warmup {i + 1}/{warmup}', flush=True)
             before = self.memory_stats()
             repeats = []
@@ -562,7 +590,7 @@ class Postgres(Store):
         self.client.execute('SET enable_seqscan = off')
         self.table = f'{self.a.dataset}_vectors'
         self.server_settings = settings
-        operator = '<=>' if DATASETS[self.a.dataset].distance == 'cosine' else '<->'
+        operator = {'cosine': '<=>', 'l2': '<->', 'ip': '<#>'}[DATASETS[self.a.dataset].distance]
         self.query_sql = f'SELECT id FROM {self.table} ORDER BY embedding {operator} %s LIMIT 10'
 
     def attach(self):
