@@ -1,23 +1,23 @@
 Architectures: amd64
 Codename: bookworm
 Components: main
-Date: Thu, 19 Nov 2026 02:27:39 +0000
+Date: Fri, 25 Dec 2026 23:46:32 +0000
 Label: pgvectorfast
 Origin: pgvectorfast
 Suite: bookworm
 MD5Sum:
- 62256689866a30aa12630c96a7694a71              152 Release
- f644f09958440d20049a90b127cfab24             4247 main/binary-amd64/Packages
- 6dad656d93ba5037db04e5ecd99be556             1009 main/binary-amd64/Packages.gz
+ d4a11a178f62f8502b8602472437480a              152 Release
+ b968f8f70862dfd8cc49ff809b79d366             5404 main/binary-amd64/Packages
+ bd293eb739e59a19225b6fd78bbe6e2d             1205 main/binary-amd64/Packages.gz
 SHA1:
- e885a7cbc0e13918f3e16682a95091fb6726c2a5              152 Release
- 3251dbed1eebc9ee40da4ec0728e1209cf636d08             4247 main/binary-amd64/Packages
- db397291c7d243b11b22bdbba89095a8d3fa2beb             1009 main/binary-amd64/Packages.gz
+ 5d42de4f785cfc3236c3d8b7c587759601296181              152 Release
+ 85c6c71143f727296ee4dd6cd6851e3e22ac9c7c             5404 main/binary-amd64/Packages
+ 59677484168c1b6b851b3ddc35ebeab309cedce3             1205 main/binary-amd64/Packages.gz
 SHA256:
- 50d5468eb2a3106ac65579e7b9ca4286dd694f017e660cb971b299bad8d05232              152 Release
- 812894f92456683932f1baf96606f690178163ebe5a4be289c428f5f77f685cc             4247 main/binary-amd64/Packages
- ad95a3ed5687ca0e72302c5fda88d6503b5f3a9127b5f3cf9b66af03360b90d8             1009 main/binary-amd64/Packages.gz
+ ac4251481a775de12f4e3279cf14683dec7f46eee89f0356a909f7be1793765f              152 Release
+ 66429c4872600ac3e6e6be3212da138776ae2d8a74392854149bdf7f2af1a53e             5404 main/binary-amd64/Packages
+ 0177f283bb66b531776e374acf734eddaaee398e7965c1a5a9e1f367ba038053             1205 main/binary-amd64/Packages.gz
 SHA512:
- c7b5c1813a5c63da5747d30e52f9d0c3058e24077807a5bfaa6c50f7e6a3d616d79e487bac8420fe96f927593b47df007600d92e380b06d0d5b32a3193bd82b5              152 Release
- 05cec4b8f50c6bd75dbd713a69ad551754216b82d1b56d6599d47c1e4bdfc6a24776bac26c11335d3327138e2c0f5b6781606b5a2700875107618615b9f7718a             4247 main/binary-amd64/Packages
- e635688cb0ed86c6b9bc2e28b3bd0d23108157ce45972a0025031c128919b3dcaa584a25928ed7cd73a1bd61f6b5cdaa0bba2a38af1284fe2189280570f0e55e             1009 main/binary-amd64/Packages.gz
+ 2efeb2c7574d7294d2200a3b823eca8aae5447e273473727e1d8a3538f6ae1dff38a6543a24da6f87a3bb6be52ab414f071b9912f9c60dabb9bdb13e70af7059              152 Release
+ 7dfe1b25a18ae543ace5d02cf6ac005b604016b03ba33328c0bce3b0e0fea8328f4d3f86799a039421f6c71019ebf45b4e7e9fa0a3234294dee589aa17ef48e5             5404 main/binary-amd64/Packages
+ 16edb5528e85cc1fb9b76bc1cad912df797ac248bf3a7f6ced9ecf54648e9df5cc561a97a92d8df2e6db4f9e290cc5809b1f6a9f450d205c17124805bf2cef73             1205 main/binary-amd64/Packages.gz

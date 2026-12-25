@@ -86,3 +86,26 @@ Description: Fast pgvector + Calico shared buffer pool extension for PostgreSQL 
  and bit types alongside the Calico array-based shared buffer pool manager,
  optimistic lock-free HNSW reads, and batched group prefetching.
 
+Package: postgresql-18-pgvectorfast
+Version: 0.3.0+pg18.7-1.pgdg12+5
+Architecture: amd64
+Maintainer: Xinjing Zhou <zxjcarrot@gmail.com>
+Installed-Size: 6124
+Depends: libc6 (>= 2.34), libcapstone4 (>= 4), postgresql-18 (= 18.7-1.pgdg12+5), postgresql-18-dbgsym (= 18.7-1.pgdg12+5)
+Conflicts: postgresql-18-pgvector
+Replaces: postgresql-18-pgvector
+Provides: postgresql-18-pgvector
+Filename: pool/bookworm/main/p/postgresql-18-pgvectorfast/postgresql-18-pgvectorfast_0.3.0+pg18.7-1.pgdg12+5_amd64.deb
+Size: 2120124
+MD5sum: e4be448496dc0de386dd3c09bd2a8d94
+SHA1: 84069992fc76540c5b7ab57e4bb27f7dcbd43362
+SHA256: 500d712dbcb8cbbf420a6caa0021d4f8b37934d81de94a56421997cb9e4078c1
+Section: database
+Priority: optional
+Homepage: https://github.com/mitdbg/pgvectorfast
+Description: Fast pgvector + Calico buffer pool + MorphCache extension for PostgreSQL 18
+ Drop-in replacement for pgvector providing the vector, halfvec, sparsevec,
+ and bit types alongside the Calico array-based shared buffer pool manager,
+ optimistic lock-free HNSW reads, batched group prefetching, and MorphCache
+ adaptive-precision vector and graph caching for high-dimensional HNSW search.
+
