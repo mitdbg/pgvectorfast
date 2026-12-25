@@ -5,11 +5,11 @@ use PostgreSQL::Test::Utils;
 use Test::More;
 
 # Extensive test for modular HNSW distance filter modes:
-#   bitplane, rabitq, rabitq_ssd, exrabitq_2b, exrabitq_4b, spectral_split
+#   bitplane, rabitq, rabitq_ssd, exrabitq_2b, exrabitq_4b, morphcache
 # Exercises:
 #   - 1024d clustered/low-rank vectors (L2, IP, Cosine)
-#   - 256d isotropic vectors (Spectral-Split Energy Gate r=0 fallback)
-#   - 1536d halfvec (0.5b Spectral-Split residual + F16C path)
+#   - 256d isotropic vectors (MorphCache Energy Gate r=0 fallback)
+#   - 1536d halfvec (0.5b MorphCache residual + F16C path)
 #   - Dynamic mode switching within the same PostgreSQL cluster
 #   - Distribution shift + concurrent INSERT/UPDATE/DELETE + distance-filtered scans
 
@@ -46,7 +46,7 @@ sub make_iso_vec
 my $node = PostgreSQL::Test::Cluster->new('dist_filter_modes');
 $node->init;
 $node->append_conf('postgresql.conf',
-	"shared_preload_libraries = 'vectorfast'\nshared_buffers = '32MB'\nhnsw.dist_filter_cache_mb = 8\nautovacuum = off\njit = off\n");
+	"shared_preload_libraries = 'vectorfast'\nshared_buffers = '32MB'\nhnsw.morph_cache_size = '8MB'\nhnsw.enable_morphcache = off\nautovacuum = off\njit = off\n");
 $node->start;
 
 $node->safe_psql('postgres', 'CREATE EXTENSION vectorfast;');
@@ -145,7 +145,7 @@ $node->safe_psql('postgres', q{
 		WITH (m = 16, ef_construction = 64);
 });
 
-my @modes = ('bitplane', 'rabitq', 'rabitq_ssd', 'exrabitq_2b', 'exrabitq_4b', 'spectral_split');
+my @modes = ('bitplane', 'rabitq', 'rabitq_ssd', 'exrabitq_2b', 'exrabitq_4b', 'morphcache');
 
 # 3. Test all 6 modes on 1024d L2 and Cosine
 for my $mode (@modes)
@@ -182,7 +182,7 @@ for my $mode (@modes)
 	}
 }
 
-# 4. Verify 256d isotropic (Energy Gate r=0 fallback) & 1536d halfvec under spectral_split
+# 4. Verify 256d isotropic (Energy Gate r=0 fallback) & 1536d halfvec under morphcache
 for my $tc (
 	{ table => 'items_256_iso', dim => 256, mk => \&make_iso_vec, label => '256d isotropic' },
 	{ table => 'items_1536_hv', dim => 1536, mk => \&make_clustered_vec, label => '1536d halfvec' }
@@ -201,7 +201,7 @@ for my $tc (
 		my @res = split("\n", $node->safe_psql('postgres', qq{
 			SET enable_seqscan = off;
 			SET hnsw.enable_dist_filter = on;
-			SET hnsw.dist_filter_mode = 'spectral_split';
+			SET hnsw.dist_filter_mode = 'morphcache';
 			SET hnsw.ef_search = 96;
 			SELECT id FROM $tc->{table} ORDER BY v <=> '$qv' LIMIT 10;
 			SELECT id FROM $tc->{table} ORDER BY v <=> '$qv' LIMIT 10;
@@ -209,10 +209,10 @@ for my $tc (
 		my @res2 = @res[10 .. 19];
 		$hits += scalar grep { exists $truth_set{$_} } @res2;
 	}
-	cmp_ok($hits / 40, '>=', 0.90, "spectral_split $tc->{label} recall >= 0.90");
+	cmp_ok($hits / 40, '>=', 0.90, "morphcache $tc->{label} recall >= 0.90");
 }
 
-# 4b. Verify generalized hnsw.spectral_max_tiers = 1..4 on 1024d clustered & 256d isotropic
+# 4b. Verify generalized hnsw.morphcache_max_tiers = 1..4 on 1024d clustered & 256d isotropic
 for my $tiers (1, 2, 3, 4)
 {
 	for my $tc (
@@ -233,8 +233,8 @@ for my $tiers (1, 2, 3, 4)
 			my @res = split("\n", $node->safe_psql('postgres', qq{
 				SET enable_seqscan = off;
 				SET hnsw.enable_dist_filter = on;
-				SET hnsw.dist_filter_mode = 'spectral_split';
-				SET hnsw.spectral_max_tiers = $tiers;
+				SET hnsw.dist_filter_mode = 'morphcache';
+				SET hnsw.morphcache_max_tiers = $tiers;
 				SET hnsw.ef_search = 96;
 				SELECT id FROM $tc->{table} ORDER BY v <=> '$qv' LIMIT 10;
 				SELECT id FROM $tc->{table} ORDER BY v <=> '$qv' LIMIT 10;
@@ -242,11 +242,42 @@ for my $tiers (1, 2, 3, 4)
 			my @res2 = @res[10 .. 19];
 			$hits += scalar grep { exists $truth_set{$_} } @res2;
 		}
-		cmp_ok($hits / 40, '>=', 0.90, "spectral_split max_tiers=$tiers $tc->{label} recall >= 0.90");
+		cmp_ok($hits / 40, '>=', 0.90, "morphcache max_tiers=$tiers $tc->{label} recall >= 0.90");
 	}
 }
 
-# 5. Distribution shift + concurrent workload under spectral_split
+# 4c. Verify morphcache max_tiers=3 with internal batched beam hop + prefetch on 1024d and 256d
+for my $tc (
+	{ table => 'items_1024', dim => 1024, mk => \&make_clustered_vec, label => '1024d' },
+	{ table => 'items_256_iso', dim => 256, mk => \&make_iso_vec, label => '256d' }
+)
+{
+	my $hits = 0;
+	for my $s (1 .. 4)
+	{
+		my $qv = $tc->{mk}->($tc->{dim}, $s * 3.17);
+		my @truth = split("\n", $node->safe_psql('postgres', qq{
+			SET enable_seqscan = on;
+			SET enable_indexscan = off;
+			SELECT id FROM $tc->{table} ORDER BY v <=> '$qv' LIMIT 10;
+		}));
+		my %truth_set = map { $_ => 1 } @truth;
+		my @res = split("\n", $node->safe_psql('postgres', qq{
+			SET enable_seqscan = off;
+			SET hnsw.enable_dist_filter = on;
+			SET hnsw.dist_filter_mode = 'morphcache';
+			SET hnsw.morphcache_max_tiers = 3;
+			SET hnsw.ef_search = 96;
+			SELECT id FROM $tc->{table} ORDER BY v <=> '$qv' LIMIT 10;
+			SELECT id FROM $tc->{table} ORDER BY v <=> '$qv' LIMIT 10;
+		}));
+		my @res2 = @res[10 .. 19];
+		$hits += scalar grep { exists $truth_set{$_} } @res2;
+	}
+	cmp_ok($hits / 40, '>=', 0.90, "morphcache batched t3 $tc->{label} recall >= 0.90");
+}
+
+# 5. Distribution shift + concurrent workload under morphcache
 my $q1024 = make_clustered_vec(1024, 5.55);
 my $shift_vec_expr = "ARRAY(SELECT (CASE WHEN j > 512 AND j <= 544 THEN 3.0 * cos(j * 0.41 + random()) ELSE 0.05 * (random() - 0.5) END)::real FROM generate_series(1, 1024) j)::real[]::vector(1024)";
 $node->pgbench(
@@ -254,14 +285,14 @@ $node->pgbench(
 	0,
 	[qr{actually processed}],
 	[qr{^$}],
-	'4-client concurrent DML + spectral_split scans under distribution shift',
+	'4-client concurrent DML + morphcache scans under distribution shift',
 	{
 		'054_insert_shift@50' => "INSERT INTO items_1024 (id, v) VALUES (nextval('mode_seq'), l2_normalize($shift_vec_expr));",
-		'054_scan@100' => "SET enable_seqscan = off; SET hnsw.enable_dist_filter = on; SET hnsw.dist_filter_mode = 'spectral_split'; SET hnsw.ef_search = 64; WITH r AS (SELECT id FROM items_1024 ORDER BY v <=> '$q1024' LIMIT 5) SELECT 1 / CASE WHEN count(*) = 5 THEN 1 ELSE 0 END FROM r;"
+		'054_scan@100' => "SET enable_seqscan = off; SET hnsw.enable_dist_filter = on; SET hnsw.dist_filter_mode = 'morphcache'; SET hnsw.ef_search = 64; WITH r AS (SELECT id FROM items_1024 ORDER BY v <=> '$q1024' LIMIT 5) SELECT 1 / CASE WHEN count(*) = 5 THEN 1 ELSE 0 END FROM r;"
 	});
 
 my $pool_json = $node->safe_psql('postgres', q{
-	SET hnsw.dist_filter_mode = 'spectral_split';
+	SET hnsw.dist_filter_mode = 'morphcache';
 	SET enable_seqscan = off;
 	SELECT id FROM items_1024 ORDER BY v <=> (SELECT v FROM items_1024 LIMIT 1) LIMIT 5;
 	SELECT calico.pool_statistics()::text;

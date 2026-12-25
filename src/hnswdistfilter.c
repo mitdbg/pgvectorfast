@@ -9,10 +9,12 @@
 
 #include "calico_internal.h"
 #include "hnswdistfilter.h"
+#include "hnswmorphcache.h"
 #include "vector_simd.h"
 #include "miscadmin.h"
 #include "storage/bufmgr.h"
 #include "storage/ipc.h"
+#include "storage/lwlock.h"
 #include "storage/shmem.h"
 
 StaticAssertDecl(sizeof(HnswDistFilterBucketTags) == 192,
@@ -23,9 +25,10 @@ StaticAssertDecl(sizeof(HnswDistFilterSlotHeader) == 64,
 				 "HnswDistFilterSlotHeader must occupy one 64B cache line");
 
 bool		hnsw_enable_dist_filter = true;
+bool		hnsw_enable_morphcache = true;
 int			hnsw_dist_filter_mode = HNSW_DF_MODE_BITPLANE;
-int			hnsw_spectral_max_tiers = 2;
-int			hnsw_dist_filter_cache_mb = -1;
+int			hnsw_morphcache_max_tiers = 2;
+int			hnsw_morph_cache_size = -1;
 bool		hnsw_dist_filter_cpu_ok = false;
 bool		hnsw_dist_filter_cpu_vnni = false;
 HnswDistFilterBucketTags *hnsw_dist_filter_tags = NULL;
@@ -34,7 +37,12 @@ pg_atomic_uint64 *hnsw_dist_filter_blk_gen = NULL;
 pg_atomic_uint32 *hnsw_dist_filter_clock = NULL;
 pg_atomic_uint32 *hnsw_dist_filter_group_mode = NULL;
 uint32		hnsw_dist_filter_buckets = 0;
+char	   *hnsw_dist_filter_bulk_base = NULL;
+Size		hnsw_dist_filter_bulk_bytes = 0;
+HnswMorphCacheCtrl *hnsw_morphcache_ctrl = NULL;
 HnswDistFilterStats hnsw_dist_filter_stats = {0};
+
+static LWLock *hnsw_cache_layout_lock = NULL;
 
 typedef struct HnswSpectralEpochData
 {
@@ -42,6 +50,8 @@ typedef struct HnswSpectralEpochData
 	bool		valid;
 	bool		r_active;
 	bool		use_mu;
+	uint8		num_pca_blocks;
+	bool		block0_i8;
 	float		norm2_mu;
 	float		eta_captured;
 	uint16		mu_fp16[HNSW_DIST_FILTER_MAX_DIM];
@@ -100,13 +110,13 @@ HnswDistFilterResolveBuckets(void)
 	Size		budget;
 	Size		buckets;
 
-	if (!hnsw_enable_dist_filter || hnsw_dist_filter_cache_mb == 0)
+	if ((!hnsw_enable_dist_filter && !hnsw_enable_morphcache) || hnsw_morph_cache_size == 0)
 		return 0;
 
-	if (hnsw_dist_filter_cache_mb < 0)
+	if (hnsw_morph_cache_size < 0)
 		budget = ((Size) NBuffers * (Size) BLCKSZ) / 5U; /* ~20% of shared_buffers */
 	else
-		budget = (Size) hnsw_dist_filter_cache_mb << 20;
+		budget = (Size) hnsw_morph_cache_size << 20;
 
 	buckets = budget / per_bucket;
 	if (buckets == 0)
@@ -115,6 +125,24 @@ HnswDistFilterResolveBuckets(void)
 		buckets = max_buckets;
 
 	return (uint32) buckets;
+}
+
+static inline Size
+HnswDistFilterAlign64(Size s)
+{
+	return (s + 63U) & ~(Size) 63U;
+}
+
+static inline Size
+HnswDistFilterBulkBytes(uint32 buckets)
+{
+	Size		sz = mul_size((Size) buckets, sizeof(HnswDistFilterBucketTags));
+
+	sz = add_size(sz, mul_size((Size) buckets * HNSW_DIST_FILTER_GROUP_LINES,
+							   sizeof(HnswDistFilterArenaLine)));
+	sz = add_size(sz, mul_size((Size) buckets, sizeof(pg_atomic_uint32)));
+	sz = add_size(sz, mul_size((Size) buckets, sizeof(pg_atomic_uint32)));
+	return sz;
 }
 
 Size
@@ -126,14 +154,15 @@ HnswDistFilterShmemSize(void)
 	if (buckets == 0)
 		return 0;
 
-	sz = MAXALIGN(64);
-	sz = add_size(sz, mul_size((Size) buckets, sizeof(HnswDistFilterBucketTags)));
-	sz = add_size(sz, mul_size((Size) buckets * HNSW_DIST_FILTER_GROUP_LINES,
-							   sizeof(HnswDistFilterArenaLine)));
-	sz = add_size(sz, mul_size((Size) HNSW_DIST_FILTER_BLKGEN_BUCKETS, sizeof(pg_atomic_uint64)));
-	sz = add_size(sz, mul_size((Size) buckets, sizeof(pg_atomic_uint32)));
-	sz = add_size(sz, mul_size((Size) buckets, sizeof(pg_atomic_uint32)));
-	sz = add_size(sz, mul_size((Size) HNSW_SPECTRAL_MAX_RELS, sizeof(HnswSpectralRelState)));
+	sz = 64;
+	sz = add_size(sz, HnswDistFilterAlign64(sizeof(HnswMorphCacheCtrl)));
+	sz = add_size(sz, HnswDistFilterAlign64(mul_size((Size) HNSW_DIST_FILTER_BLKGEN_BUCKETS,
+													 sizeof(pg_atomic_uint64))));
+	sz = add_size(sz, HnswDistFilterAlign64(mul_size((Size) HNSW_SPECTRAL_MAX_RELS,
+													 sizeof(HnswSpectralRelState))));
+	sz = add_size(sz, HnswDistFilterAlign64(HnswDistFilterBulkBytes(buckets)));
+	/* Extra 4KB readable tail guard past MorphCache end for safe SIMD over-reads */
+	sz = add_size(sz, (Size) HNSW_MORPHCACHE_TAIL_GUARD_BYTES);
 	return sz;
 }
 
@@ -143,7 +172,10 @@ HnswDistFilterShmemRequest(void)
 	Size		sz = HnswDistFilterShmemSize();
 
 	if (sz > 0)
+	{
 		RequestAddinShmemSpace(sz);
+		RequestNamedLWLockTranche("HnswMorphCache", 1);
+	}
 }
 
 void
@@ -152,7 +184,12 @@ HnswDistFilterShmemStartup(void)
 	Size		sz;
 	bool		found;
 	char	   *base;
+	char	   *ptr;
 	uint32		buckets;
+	Size		ctrl_sz;
+	Size		bg_sz;
+	Size		sp_sz;
+	Size		bulk_sz;
 
 #ifdef HNSW_DIST_FILTER_CAN_AVX2
 	hnsw_dist_filter_cpu_ok = __builtin_cpu_supports("avx2") &&
@@ -175,41 +212,123 @@ HnswDistFilterShmemStartup(void)
 		hnsw_dist_filter_clock = NULL;
 		hnsw_dist_filter_group_mode = NULL;
 		hnsw_spectral_rels = NULL;
+		hnsw_dist_filter_bulk_base = NULL;
+		hnsw_dist_filter_bulk_bytes = 0;
+		hnsw_morphcache_ctrl = NULL;
+		hnsw_cache_layout_lock = NULL;
 		hnsw_dist_filter_buckets = 0;
 		return;
 	}
 
+	ctrl_sz = HnswDistFilterAlign64(sizeof(HnswMorphCacheCtrl));
+	bg_sz = HnswDistFilterAlign64((Size) HNSW_DIST_FILTER_BLKGEN_BUCKETS * sizeof(pg_atomic_uint64));
+	sp_sz = HnswDistFilterAlign64((Size) HNSW_SPECTRAL_MAX_RELS * sizeof(HnswSpectralRelState));
+	bulk_sz = HnswDistFilterBulkBytes(buckets);
+
 	base = (char *) ShmemInitStruct("hnsw dist filter cache", sz, &found);
-	base = (char *) (((uintptr_t) base + 63U) & ~(uintptr_t) 63U);
-	hnsw_dist_filter_tags = (HnswDistFilterBucketTags *) base;
+	ptr = (char *) (((uintptr_t) base + 63U) & ~(uintptr_t) 63U);
+
+	/* Fixed prefix: never overwritten on dynamic layout switch */
+	hnsw_morphcache_ctrl = (HnswMorphCacheCtrl *) ptr;
+	ptr += ctrl_sz;
+	hnsw_dist_filter_blk_gen = (pg_atomic_uint64 *) ptr;
+	ptr += bg_sz;
+	hnsw_spectral_rels = (HnswSpectralRelState *) ptr;
+	ptr += sp_sz;
+
+	/* Reusable bulk arena shared by DistFilter and MorphCache (0 extra RAM) */
+	hnsw_dist_filter_bulk_base = ptr;
+	hnsw_dist_filter_bulk_bytes = bulk_sz;
+
+	hnsw_dist_filter_tags = (HnswDistFilterBucketTags *) ptr;
 	hnsw_dist_filter_arena = (HnswDistFilterArenaLine *) (
-		base + (Size) buckets * sizeof(HnswDistFilterBucketTags));
-	hnsw_dist_filter_blk_gen = (pg_atomic_uint64 *) (
+		ptr + (Size) buckets * sizeof(HnswDistFilterBucketTags));
+	hnsw_dist_filter_clock = (pg_atomic_uint32 *) (
 		(char *) hnsw_dist_filter_arena +
 		(Size) buckets * HNSW_DIST_FILTER_GROUP_LINES * sizeof(HnswDistFilterArenaLine));
-	hnsw_dist_filter_clock = (pg_atomic_uint32 *) (
-		(char *) hnsw_dist_filter_blk_gen +
-		(Size) HNSW_DIST_FILTER_BLKGEN_BUCKETS * sizeof(pg_atomic_uint64));
 	hnsw_dist_filter_group_mode = (pg_atomic_uint32 *) (
 		(char *) hnsw_dist_filter_clock +
 		(Size) buckets * sizeof(pg_atomic_uint32));
-	hnsw_spectral_rels = (HnswSpectralRelState *) (
-		(char *) hnsw_dist_filter_group_mode +
-		(Size) buckets * sizeof(pg_atomic_uint32));
 	hnsw_dist_filter_buckets = buckets;
+	hnsw_cache_layout_lock = &(GetNamedLWLockTranche("HnswMorphCache"))->lock;
 
 	if (!found)
 	{
-		memset(hnsw_dist_filter_tags, 0, (Size) buckets * sizeof(HnswDistFilterBucketTags));
-		memset(hnsw_dist_filter_arena, 0,
-			   (Size) buckets * HNSW_DIST_FILTER_GROUP_LINES * sizeof(HnswDistFilterArenaLine));
-		memset(hnsw_dist_filter_blk_gen, 0,
-			   (Size) HNSW_DIST_FILTER_BLKGEN_BUCKETS * sizeof(pg_atomic_uint64));
-		memset(hnsw_dist_filter_clock, 0, (Size) buckets * sizeof(pg_atomic_uint32));
-		memset(hnsw_dist_filter_group_mode, 0, (Size) buckets * sizeof(pg_atomic_uint32));
-		memset(hnsw_spectral_rels, 0,
-			   (Size) HNSW_SPECTRAL_MAX_RELS * sizeof(HnswSpectralRelState));
+		memset(hnsw_morphcache_ctrl, 0, ctrl_sz);
+		SpinLockInit(&hnsw_morphcache_ctrl->ring_lock);
+		SpinLockInit(&hnsw_morphcache_ctrl->ctrl_lock);
+		pg_atomic_init_u32(&hnsw_morphcache_ctrl->active_layout, HNSW_CACHE_LAYOUT_UNINIT);
+		pg_atomic_init_u32(&hnsw_morphcache_ctrl->layout_epoch, 1);
+		pg_atomic_init_u32(&hnsw_morphcache_ctrl->ewma_code_hit_q16, 0);
+		pg_atomic_init_u32(&hnsw_morphcache_ctrl->ewma_adj_hit_q16, 65536);
+		pg_atomic_init_u32(&hnsw_morphcache_ctrl->target_tier, HNSW_MORPHCACHE_TIER_L1);
+		pg_atomic_init_u32(&hnsw_morphcache_ctrl->avg_adj_bytes, 120);
+		pg_atomic_init_u32(&hnsw_morphcache_ctrl->ring_wrapped, 0);
+		pg_atomic_init_u64(&hnsw_morphcache_ctrl->head_off, 0);
+		pg_atomic_init_u64(&hnsw_morphcache_ctrl->tail_off, 0);
+		pg_atomic_init_u64(&hnsw_morphcache_ctrl->queries_completed, 0);
+
+		/*
+		 * Leave blk_gen, spectral_rels, and bulk_base untouched at postmaster
+		 * startup: ShmemInitStruct allocates from demand-zeroed anonymous shared
+		 * memory, so low-dimensional workloads (< 256d) pay zero physical RSS.
+		 */
 	}
+}
+
+bool
+HnswDistFilterAcquireLayout(bool want_morphcache, int dim)
+{
+	uint32		want = want_morphcache ? HNSW_CACHE_LAYOUT_MORPHCACHE : HNSW_CACHE_LAYOUT_DIST_FILTER;
+
+	if (unlikely(hnsw_morphcache_ctrl == NULL ||
+				 hnsw_cache_layout_lock == NULL ||
+				 hnsw_dist_filter_bulk_base == NULL ||
+				 hnsw_dist_filter_bulk_bytes == 0))
+		return false;
+
+	for (;;)
+	{
+		LWLockAcquire(hnsw_cache_layout_lock, LW_SHARED);
+		if (likely(pg_atomic_read_u32(&hnsw_morphcache_ctrl->active_layout) == want))
+		{
+			if (want_morphcache && unlikely(hnsw_morphcache_ctrl->dir_sets == 0 ||
+											 hnsw_morphcache_ctrl->ring_cap < 16384))
+			{
+				LWLockRelease(hnsw_cache_layout_lock);
+				return false;
+			}
+			return true;
+		}
+		LWLockRelease(hnsw_cache_layout_lock);
+
+		LWLockAcquire(hnsw_cache_layout_lock, LW_EXCLUSIVE);
+		{
+			uint32		prev = pg_atomic_read_u32(&hnsw_morphcache_ctrl->active_layout);
+
+			if (prev != want)
+			{
+				bool		need_zero = (prev != HNSW_CACHE_LAYOUT_UNINIT);
+
+				if (want_morphcache)
+					HnswMorphCacheInitLayoutLocked(dim, need_zero);
+				else if (need_zero)
+					memset(hnsw_dist_filter_bulk_base, 0, hnsw_dist_filter_bulk_bytes);
+
+				pg_write_barrier();
+				pg_atomic_write_u32(&hnsw_morphcache_ctrl->active_layout, want);
+				(void) pg_atomic_fetch_add_u32(&hnsw_morphcache_ctrl->layout_epoch, 1U);
+			}
+		}
+		LWLockRelease(hnsw_cache_layout_lock);
+	}
+}
+
+void
+HnswDistFilterReleaseLayout(void)
+{
+	if (likely(hnsw_cache_layout_lock != NULL))
+		LWLockRelease(hnsw_cache_layout_lock);
 }
 
 #ifdef HNSW_DIST_FILTER_CAN_AVX2
@@ -357,6 +476,7 @@ HnswDistFilterPrepareQueryAvx2(HnswDistFilterQuery *sq,
 	int32		tmpi[8];
 
 	sq->active = false;
+	sq->is_ring = false;
 	if (!hnsw_enable_dist_filter || !hnsw_dist_filter_cpu_ok ||
 		hnsw_dist_filter_tags == NULL || hnsw_dist_filter_arena == NULL ||
 		hnsw_dist_filter_buckets == 0 || queryVec == NULL)
@@ -766,8 +886,8 @@ HnswDistFilterInsertAvx2(const HnswDistFilterQuery *sq,
 				 hnsw_dist_filter_arena == NULL || hnsw_dist_filter_blk_gen == NULL ||
 				 hnsw_dist_filter_buckets == 0 ||
 				 (tier > 0 && sq->filter_mode != HNSW_DF_MODE_BITPLANE &&
-				  sq->filter_mode != HNSW_DF_MODE_SPECTRAL_SPLIT) ||
-				 (tier > 1 && sq->filter_mode != HNSW_DF_MODE_SPECTRAL_SPLIT) ||
+				  sq->filter_mode != HNSW_DF_MODE_MORPHCACHE) ||
+				 (tier > 1 && sq->filter_mode != HNSW_DF_MODE_MORPHCACHE) ||
 				 (opt_validate && entry_ptr == NULL)))
 		return;
 
@@ -865,6 +985,15 @@ HnswDistFilterInsertAvx2(const HnswDistFilterQuery *sq,
 	}
 	else
 	{
+		uint32		clk1 = pg_atomic_read_u32(&hnsw_dist_filter_clock[b1]);
+		uint32		clk2 = (b2 != b1) ? pg_atomic_read_u32(&hnsw_dist_filter_clock[b2]) : 0;
+		uint32		l2_cnt1 = 0;
+		uint32		l2_cnt2 = 0;
+		int			l2_cold1 = -1;
+		int			l2_cold2 = -1;
+		int			l1_cold1 = -1;
+		int			l1_cold2 = -1;
+
 		for (uint32 w = 0; w < nways; w++)
 		{
 			HnswDistFilterSlot *cand = HnswDistFilterGetSlot(sq, (int32) ((b1 << 5) | w));
@@ -877,8 +1006,18 @@ HnswDistFilterInsertAvx2(const HnswDistFilterQuery *sq,
 				victim = (int) w;
 				break;
 			}
-			if (l2_victim1 < 0 && (cand->hdr.dim & HNSW_DIST_FILTER_TIER_MASK) != 0)
-				l2_victim1 = (int) w;
+			if ((cand->hdr.dim & HNSW_DIST_FILTER_TIER_MASK) != 0)
+			{
+				l2_cnt1++;
+				if (l2_victim1 < 0)
+					l2_victim1 = (int) w;
+				if (l2_cold1 < 0 && (clk1 & (1U << w)) == 0)
+					l2_cold1 = (int) w;
+			}
+			else if (l1_cold1 < 0 && (clk1 & (1U << w)) == 0)
+			{
+				l1_cold1 = (int) w;
+			}
 		}
 		if (victim < 0 && b2 != b1)
 		{
@@ -894,27 +1033,63 @@ HnswDistFilterInsertAvx2(const HnswDistFilterQuery *sq,
 					victim = (int) w;
 					break;
 				}
-				if (l2_victim2 < 0 && (cand->hdr.dim & HNSW_DIST_FILTER_TIER_MASK) != 0)
-					l2_victim2 = (int) w;
+				if ((cand->hdr.dim & HNSW_DIST_FILTER_TIER_MASK) != 0)
+				{
+					l2_cnt2++;
+					if (l2_victim2 < 0)
+						l2_victim2 = (int) w;
+					if (l2_cold2 < 0 && (clk2 & (1U << w)) == 0)
+						l2_cold2 = (int) w;
+				}
+				else if (l1_cold2 < 0 && (clk2 & (1U << w)) == 0)
+				{
+					l1_cold2 = (int) w;
+				}
 			}
 		}
 		if (victim < 0)
 		{
 			static uint32 miss_ctr = 0;
 			uint32		m = miss_ctr++;
+			uint32		l2_cap = Max(1U, nways / 6U);
 
-			if ((m & 7U) != 0)
+			if (!is_l2_tier && (m & 7U) != 0)
 				return;
 
 			/*
-			 * Under OOM pressure (both candidate groups full), Tier L2
-			 * refinement slots never evict Tier L1 base slots; they only
-			 * recycle existing Tier L2 slots. Conversely, Tier L1 base
-			 * insertions evict Tier L2 slots first before sweeping CLOCK.
+			 * Under OOM pressure (both candidate groups full), allow Tier L2+
+			 * refinement slots to claim up to a bounded quota (nways / 6) by
+			 * evicting only CLOCK-cold (ref=0) Tier L1 slots, then recycle
+			 * existing L2+ slots. Conversely, Tier L1 only prefers evicting
+			 * cold over-cap L2+ slots before sweeping CLOCK.
 			 */
 			if (is_l2_tier)
 			{
-				if (l2_victim1 >= 0)
+				uint64		ch = hnsw_dist_filter_stats.cache_hits;
+				uint64		pb3 = hnsw_dist_filter_stats.pruned_b3;
+				bool		allow_evict_l1 = (ch >= 10000ULL && pb3 * 100ULL < ch * 65ULL);
+
+				if (allow_evict_l1 && l2_cnt1 < l2_cap && l1_cold1 >= 0)
+				{
+					target_b = b1;
+					victim = l1_cold1;
+				}
+				else if (allow_evict_l1 && b2 != b1 && l2_cnt2 < l2_cap && l1_cold2 >= 0)
+				{
+					target_b = b2;
+					victim = l1_cold2;
+				}
+				else if (l2_cold1 >= 0)
+				{
+					target_b = b1;
+					victim = l2_cold1;
+				}
+				else if (l2_cold2 >= 0)
+				{
+					target_b = b2;
+					victim = l2_cold2;
+				}
+				else if (l2_victim1 >= 0)
 				{
 					target_b = b1;
 					victim = l2_victim1;
@@ -925,17 +1100,22 @@ HnswDistFilterInsertAvx2(const HnswDistFilterQuery *sq,
 					victim = l2_victim2;
 				}
 				else
+				{
+					if (allow_evict_l1 && l2_cnt1 < l2_cap)
+						(void) pg_atomic_fetch_and_u32(&hnsw_dist_filter_clock[b1],
+													   ~(1U << (m % nways)));
 					return;
+				}
 			}
-			else if (l2_victim1 >= 0)
+			else if (l2_cold1 >= 0 && l2_cnt1 >= l2_cap)
 			{
 				target_b = b1;
-				victim = l2_victim1;
+				victim = l2_cold1;
 			}
-			else if (l2_victim2 >= 0)
+			else if (l2_cold2 >= 0 && l2_cnt2 >= l2_cap)
 			{
 				target_b = b2;
-				victim = l2_victim2;
+				victim = l2_cold2;
 			}
 			else
 			{
@@ -1216,7 +1396,7 @@ HnswDistFilterInsertAvx2(const HnswDistFilterQuery *sq,
  *   2. rabitq_ssd   (0.5-bit subsampled RaBitQ-SSD)
  *   3. exrabitq_2b  (2-bit ExRaBitQ)
  *   4. exrabitq_4b  (4-bit ExRaBitQ)
- *   5. spectral_split (Robust Spectral-Split: r=32 int8 + 0.5b/1b residual)
+ *   5. morphcache (Robust MorphCache: r=32 int8 + 0.5b/1b residual)
  * ============================================================================ */
 
 HNSW_DIST_FILTER_TARGET_AVX2
@@ -1758,7 +1938,7 @@ HnswExRabitqEvalCandAvx2(HnswDistFilterQuery *sq, int32 slot_idx,
 									dot_est, half_q_minus_max) ? 2 : 1;
 }
 
-/* --- Robust Spectral-Split (r=32 int8 + 0.5b/1b residual + Vitter Reservoir + Energy/Mean Gates) --- */
+/* --- Robust MorphCache (r=32 int8 + 0.5b/1b residual + Vitter Reservoir + Energy/Mean Gates) --- */
 
 static float hnsw_sp_Q[HNSW_SPECTRAL_RANK][HNSW_DIST_FILTER_MAX_DIM];
 static float hnsw_sp_Y[HNSW_SPECTRAL_RANK][HNSW_DIST_FILTER_MAX_DIM];
@@ -1768,8 +1948,10 @@ static float hnsw_sp_row[HNSW_DIST_FILTER_MAX_DIM];
 static Oid hnsw_sp_cache_db[HNSW_SPECTRAL_MAX_EPOCHS] = {0};
 static RelFileNumber hnsw_sp_cache_rel[HNSW_SPECTRAL_MAX_EPOCHS] = {0};
 static uint32 hnsw_sp_cache_epoch[HNSW_SPECTRAL_MAX_EPOCHS] = {0};
+static int hnsw_sp_cache_stride[HNSW_SPECTRAL_MAX_EPOCHS] = {0};
 static float hnsw_sp_cache_mu[HNSW_SPECTRAL_MAX_EPOCHS][HNSW_DIST_FILTER_MAX_DIM];
-static float hnsw_sp_cache_Ur[HNSW_SPECTRAL_MAX_EPOCHS][HNSW_SPECTRAL_RANK][HNSW_DIST_FILTER_MAX_DIM];
+/* Contiguous conflict-free basis storage: stride = ((dim + 7) & ~7) + 8 avoids 4KB L1D set conflicts */
+static float hnsw_sp_cache_Ur[HNSW_SPECTRAL_MAX_EPOCHS][HNSW_SPECTRAL_RANK * (HNSW_DIST_FILTER_MAX_DIM + 16)];
 
 HNSW_DIST_FILTER_TARGET_AVX2
 static inline float
@@ -1809,6 +1991,20 @@ HnswSpectralAxpyF32Avx2(float *y, float alpha, const float *x, int dim)
 }
 
 HNSW_DIST_FILTER_TARGET_AVX2
+static inline uint16
+HnswSpectralF32ToFp16BitsAvx2(float v)
+{
+	return (uint16) _mm_extract_epi16(_mm_cvtps_ph(_mm_set_ss(v), _MM_FROUND_TO_NEAREST_INT), 0);
+}
+
+HNSW_DIST_FILTER_TARGET_AVX2
+static inline float
+HnswSpectralFp16BitsToF32Avx2(uint16 bits)
+{
+	return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) bits)));
+}
+
+HNSW_DIST_FILTER_TARGET_AVX2
 static inline void
 HnswSpectralCvtFp16ToF32Avx2(const uint16 *src, float *dst, int dim)
 {
@@ -1821,7 +2017,7 @@ HnswSpectralCvtFp16ToF32Avx2(const uint16 *src, float *dst, int dim)
 		_mm256_storeu_ps(dst + i, v);
 	}
 	for (; i < dim; i++)
-		dst[i] = HalfToFloat4((half) src[i]);
+		dst[i] = HnswSpectralFp16BitsToF32Avx2(src[i]);
 }
 
 HNSW_DIST_FILTER_TARGET_AVX2
@@ -1837,7 +2033,7 @@ HnswSpectralCvtF32ToFp16Avx2(const float *src, uint16 *dst, int dim)
 		_mm_storeu_si128((__m128i *) (dst + i), h);
 	}
 	for (; i < dim; i++)
-		dst[i] = (uint16) Float4ToHalf(src[i]);
+		dst[i] = HnswSpectralF32ToFp16BitsAvx2(src[i]);
 }
 
 HNSW_DIST_FILTER_TARGET_AVX2
@@ -1847,17 +2043,22 @@ HnswSpectralMgsOrthonormalizeAvx2(float basis[HNSW_SPECTRAL_RANK][HNSW_DIST_FILT
 {
 	for (int k = 0; k < r; k++)
 	{
+		float		init_norm2 = HnswSpectralDotF32Avx2(basis[k], basis[k], dim);
 		float		norm2;
 		float		inv;
 
-		for (int prev = 0; prev < k; prev++)
+		/* Two passes of Modified Gram-Schmidt for machine-precision orthogonality */
+		for (int pass = 0; pass < 2; pass++)
 		{
-			float		proj = HnswSpectralDotF32Avx2(basis[k], basis[prev], dim);
+			for (int prev = 0; prev < k; prev++)
+			{
+				float		proj = HnswSpectralDotF32Avx2(basis[k], basis[prev], dim);
 
-			HnswSpectralAxpyF32Avx2(basis[k], -proj, basis[prev], dim);
+				HnswSpectralAxpyF32Avx2(basis[k], -proj, basis[prev], dim);
+			}
 		}
 		norm2 = HnswSpectralDotF32Avx2(basis[k], basis[k], dim);
-		if (norm2 <= 1e-20f)
+		if (norm2 <= 1e-12f || (init_norm2 > 0.0f && norm2 <= 1e-10f * init_norm2))
 		{
 			uint64		s = hnsw_dist_filter_mix64((uint64) k * 0x9e3779b97f4a7c15ULL + 17ULL);
 
@@ -1866,17 +2067,27 @@ HnswSpectralMgsOrthonormalizeAvx2(float basis[HNSW_SPECTRAL_RANK][HNSW_DIST_FILT
 				s = hnsw_dist_filter_mix64(s + (uint64) j);
 				basis[k][j] = (s & 1ULL) ? 1.0f : -1.0f;
 			}
-			for (int prev = 0; prev < k; prev++)
+			for (int pass = 0; pass < 2; pass++)
 			{
-				float		proj = HnswSpectralDotF32Avx2(basis[k], basis[prev], dim);
+				for (int prev = 0; prev < k; prev++)
+				{
+					float		proj = HnswSpectralDotF32Avx2(basis[k], basis[prev], dim);
 
-				HnswSpectralAxpyF32Avx2(basis[k], -proj, basis[prev], dim);
+					HnswSpectralAxpyF32Avx2(basis[k], -proj, basis[prev], dim);
+				}
 			}
 			norm2 = HnswSpectralDotF32Avx2(basis[k], basis[k], dim);
 		}
-		inv = 1.0f / sqrtf(norm2 + 1e-20f);
-		for (int j = 0; j < dim; j++)
-			basis[k][j] *= inv;
+		if (norm2 > 1e-12f)
+		{
+			inv = 1.0f / sqrtf(norm2);
+			for (int j = 0; j < dim; j++)
+				basis[k][j] *= inv;
+		}
+		else
+		{
+			memset(basis[k], 0, (Size) dim * sizeof(float));
+		}
 	}
 }
 
@@ -1944,20 +2155,21 @@ HnswSpectralGetRelState(Oid dbOid, RelFileNumber relNode, uint16 dim, bool creat
 
 HNSW_DIST_FILTER_TARGET_AVX2
 static float
-HnswSpectralEvalEnergyAvx2(HnswSpectralRelState *rel, int ns, int dim,
-						   const float basis[HNSW_SPECTRAL_RANK][HNSW_DIST_FILTER_MAX_DIM],
-						   const float *mu, float *e_tot_out)
+HnswSpectralEvalEnergyRangeAvx2(HnswSpectralRelState *rel, int start_idx, int end_idx,
+								int dim, int rank,
+								const float basis[HNSW_SPECTRAL_RANK][HNSW_DIST_FILTER_MAX_DIM],
+								const float *mu, float *e_tot_out)
 {
 	float		e_tot = 0.0f;
 	float		e_top = 0.0f;
 
-	for (int i = 0; i < ns; i++)
+	for (int i = start_idx; i < end_idx; i++)
 	{
 		HnswSpectralCvtFp16ToF32Avx2(rel->reservoir_fp16[i], hnsw_sp_row, dim);
 		for (int j = 0; j < dim; j++)
 			hnsw_sp_row[j] -= mu[j];
 		e_tot += HnswSpectralDotF32Avx2(hnsw_sp_row, hnsw_sp_row, dim);
-		for (int k = 0; k < HNSW_SPECTRAL_RANK; k++)
+		for (int k = 0; k < rank; k++)
 		{
 			float		p = HnswSpectralDotF32Avx2(hnsw_sp_row, basis[k], dim);
 
@@ -1969,83 +2181,358 @@ HnswSpectralEvalEnergyAvx2(HnswSpectralRelState *rel, int ns, int dim,
 }
 
 HNSW_DIST_FILTER_TARGET_AVX2
+static float
+HnswSpectralEvalEnergyAvx2(HnswSpectralRelState *rel, int ns, int dim, int rank,
+						   const float basis[HNSW_SPECTRAL_RANK][HNSW_DIST_FILTER_MAX_DIM],
+						   const float *mu, float *e_tot_out)
+{
+	return HnswSpectralEvalEnergyRangeAvx2(rel, 0, ns, dim, rank, basis, mu, e_tot_out);
+}
+
+HNSW_DIST_FILTER_TARGET_AVX2
 static void
 HnswSpectralRecomputeBasisAvx2(HnswSpectralRelState *rel)
 {
 	int			ns = (int) rel->res_count;
+	int			n_train;
+	int			val_start;
+	int			val_cnt;
 	int			dim = (int) rel->dim;
+	int			target_rank = HnswSpectralMaxFitRank(dim, ns);
 	float		inv_ns;
-	float		norm2_mu;
-	float		e_tot = 0.0f;
-	float		eta;
-	float		tau = (dim <= 384) ? 0.45f : 0.22f;
+	float		norm2_mu = 0.0f;
+	double		raw_norm2_sum = 0.0;
+	double		centered_norm2_sum = 0.0;
+	bool		new_use_mu = false;
+	double		var_by_axis[HNSW_SPECTRAL_RANK];
+	int			order[HNSW_SPECTRAL_RANK];
+	double		val_total_var = 0.0;
+	int			d_rot = ((dim + 127) >> 7) << 7;
+	double		l1_res_bytes = (double) Max(1, d_rot >> 3);
+	double		break_even = (double) HNSW_SPECTRAL_BLOCK_I4_BYTES /
+		(l1_res_bytes + (double) HNSW_SPECTRAL_BLOCK_I4_BYTES);
+	int			max_blocks;
+	int			chosen_blocks = 0;
+	bool		chosen_block0_i8 = false;
+	double		rem_var = 0.0;
+	double		captured_var = 0.0;
+	float		eta = 0.0f;
+	float		min_energy_ratio = 0.08f;
 	uint32		next_idx;
 	HnswSpectralEpochData *ep;
 
 	if (ns < 64)
 		return;
+
+	/*
+	 * 80%/20% held-out train/validation split prevents finite-sample
+	 * Marchenko-Pastur eigenvalue inflation when ns <= dim.
+	 */
+	if (ns >= 128)
+	{
+		n_train = (ns * 4) / 5;
+		val_start = n_train;
+		val_cnt = ns - n_train;
+	}
+	else
+	{
+		n_train = ns;
+		val_start = 0;
+		val_cnt = ns;
+	}
 	inv_ns = 1.0f / (float) ns;
 
+	/* 1. Compute mean and apply non-inflation mean centering gate */
 	memset(hnsw_sp_mu, 0, (Size) dim * sizeof(float));
 	for (int i = 0; i < ns; i++)
 	{
 		HnswSpectralCvtFp16ToF32Avx2(rel->reservoir_fp16[i], hnsw_sp_row, dim);
 		HnswSpectralAxpyF32Avx2(hnsw_sp_mu, inv_ns, hnsw_sp_row, dim);
+		raw_norm2_sum += (double) HnswSpectralDotF32Avx2(hnsw_sp_row, hnsw_sp_row, dim);
 	}
 	norm2_mu = HnswSpectralDotF32Avx2(hnsw_sp_mu, hnsw_sp_mu, dim);
 
-	/* Deterministic Rademacher initialization for subspace iteration */
-	for (int k = 0; k < HNSW_SPECTRAL_RANK; k++)
+	for (int i = 0; i < ns; i++)
 	{
-		uint64		s = hnsw_dist_filter_mix64((uint64) (k + 1) * 0xbf58476d1ce4e5b9ULL);
-
+		HnswSpectralCvtFp16ToF32Avx2(rel->reservoir_fp16[i], hnsw_sp_row, dim);
 		for (int j = 0; j < dim; j++)
-		{
-			s = hnsw_dist_filter_mix64(s + (uint64) j);
-			hnsw_sp_Q[k][j] = (s & 1ULL) ? 1.0f : -1.0f;
-		}
+			hnsw_sp_row[j] -= hnsw_sp_mu[j];
+		centered_norm2_sum += (double) HnswSpectralDotF32Avx2(hnsw_sp_row, hnsw_sp_row, dim);
 	}
-	HnswSpectralMgsOrthonormalizeAvx2(hnsw_sp_Q, HNSW_SPECTRAL_RANK, dim);
 
-	/* 4 iterations of Block Power Iteration: Y = X_c^T (X_c Q) */
-	for (int iter = 0; iter < 4; iter++)
+	new_use_mu = (norm2_mu > 1e-12f && centered_norm2_sum < 0.99 * raw_norm2_sum);
+	if (!new_use_mu)
 	{
-		for (int k = 0; k < HNSW_SPECTRAL_RANK; k++)
-			memset(hnsw_sp_Y[k], 0, (Size) dim * sizeof(float));
+		memset(hnsw_sp_mu, 0, (Size) dim * sizeof(float));
+		norm2_mu = 0.0f;
+	}
 
-		for (int i = 0; i < ns; i++)
+	/* 2. Randomized block power iteration on train split (4 iterations) */
+	if (target_rank > 0 && raw_norm2_sum > 1e-12)
+	{
+		for (int k = 0; k < target_rank; k++)
 		{
-			HnswSpectralCvtFp16ToF32Avx2(rel->reservoir_fp16[i], hnsw_sp_row, dim);
+			uint64		s = hnsw_dist_filter_mix64((uint64) (k + 1) * 0xbf58476d1ce4e5b9ULL ^ (uint64) dim);
+
 			for (int j = 0; j < dim; j++)
-				hnsw_sp_row[j] -= hnsw_sp_mu[j];
-
-			for (int k = 0; k < HNSW_SPECTRAL_RANK; k++)
 			{
-				float		proj = HnswSpectralDotF32Avx2(hnsw_sp_row, hnsw_sp_Q[k], dim);
-
-				HnswSpectralAxpyF32Avx2(hnsw_sp_Y[k], proj, hnsw_sp_row, dim);
+				s = hnsw_dist_filter_mix64(s + (uint64) j);
+				hnsw_sp_Q[k][j] = (s & 1ULL) ? 1.0f : -1.0f;
 			}
 		}
-		for (int k = 0; k < HNSW_SPECTRAL_RANK; k++)
-			memcpy(hnsw_sp_Q[k], hnsw_sp_Y[k], (Size) dim * sizeof(float));
-		HnswSpectralMgsOrthonormalizeAvx2(hnsw_sp_Q, HNSW_SPECTRAL_RANK, dim);
+		HnswSpectralMgsOrthonormalizeAvx2(hnsw_sp_Q, target_rank, dim);
+
+		for (int iter = 0; iter < 4; iter++)
+		{
+			for (int k = 0; k < target_rank; k++)
+				memset(hnsw_sp_Y[k], 0, (Size) dim * sizeof(float));
+
+			for (int i = 0; i < n_train; i++)
+			{
+				HnswSpectralCvtFp16ToF32Avx2(rel->reservoir_fp16[i], hnsw_sp_row, dim);
+				if (new_use_mu)
+					for (int j = 0; j < dim; j++)
+						hnsw_sp_row[j] -= hnsw_sp_mu[j];
+
+				for (int k = 0; k < target_rank; k++)
+				{
+					float		proj = HnswSpectralDotF32Avx2(hnsw_sp_row, hnsw_sp_Q[k], dim);
+
+					if (proj != 0.0f)
+						HnswSpectralAxpyF32Avx2(hnsw_sp_Y[k], proj, hnsw_sp_row, dim);
+				}
+			}
+			for (int k = 0; k < target_rank; k++)
+				memcpy(hnsw_sp_Q[k], hnsw_sp_Y[k], (Size) dim * sizeof(float));
+			HnswSpectralMgsOrthonormalizeAvx2(hnsw_sp_Q, target_rank, dim);
+		}
+
+		/* 3. Measure unbiased held-out variance per axis and sort descending */
+		for (int k = 0; k < target_rank; k++)
+		{
+			var_by_axis[k] = 0.0;
+			order[k] = k;
+		}
+		for (int i = val_start; i < ns; i++)
+		{
+			HnswSpectralCvtFp16ToF32Avx2(rel->reservoir_fp16[i], hnsw_sp_row, dim);
+			if (new_use_mu)
+				for (int j = 0; j < dim; j++)
+					hnsw_sp_row[j] -= hnsw_sp_mu[j];
+			val_total_var += (double) HnswSpectralDotF32Avx2(hnsw_sp_row, hnsw_sp_row, dim);
+			for (int k = 0; k < target_rank; k++)
+			{
+				double		c = (double) HnswSpectralDotF32Avx2(hnsw_sp_row, hnsw_sp_Q[k], dim);
+
+				var_by_axis[k] += c * c;
+			}
+		}
+
+		/* Insertion sort descending by held-out variance (target_rank <= 160) */
+		for (int i = 1; i < target_rank; i++)
+		{
+			int			key = order[i];
+			double		kv = var_by_axis[key];
+			int			j = i - 1;
+
+			while (j >= 0 && var_by_axis[order[j]] < kv)
+			{
+				order[j + 1] = order[j];
+				j--;
+			}
+			order[j + 1] = key;
+		}
+
+		/*
+		 * 4. Runtime eigenvalue reverse water-filling on held-out variance:
+		 * keep each 32-dim 4-bit block (18 B) only while its fractional reduction
+		 * of remaining variance beats spending 18 B on 1-bit residual.
+		 */
+		max_blocks = target_rank / HNSW_SPECTRAL_BLOCK_DIMS;
+		rem_var = val_total_var;
+		captured_var = 0.0;
+		for (int b = 0; b < max_blocks; b++)
+		{
+			double		blk_var = 0.0;
+
+			for (int j = 0; j < HNSW_SPECTRAL_BLOCK_DIMS; j++)
+				blk_var += var_by_axis[order[b * HNSW_SPECTRAL_BLOCK_DIMS + j]];
+
+			if (rem_var > 1e-12 && (blk_var / rem_var) > break_even)
+			{
+				chosen_blocks = b + 1;
+				captured_var += blk_var;
+				rem_var -= blk_var;
+				if (rem_var < 0.0)
+					rem_var = 0.0;
+			}
+			else
+				break;
+		}
+		if (val_total_var > 1e-12)
+		{
+			double		ratio = captured_var / val_total_var;
+
+			if (ratio < 0.0)
+				ratio = 0.0;
+			else if (ratio > 1.0)
+				ratio = 1.0;
+			eta = (float) ratio;
+		}
+		if (eta < min_energy_ratio)
+			chosen_blocks = 0;
+
+		/*
+		 * 5. Exact held-out block-0 4-bit vs 8-bit quantization noise test:
+		 * upgrade block 0 to signed i8 (34 B) iff 4-bit IP noise variance > L1 residual IP variance.
+		 */
+		if (chosen_blocks > 0)
+		{
+			double		n_val = (double) Max(1, val_cnt);
+			double		blk0_err_var[HNSW_SPECTRAL_BLOCK_DIMS] = {0};
+			float		blk0_c[HNSW_SPECTRAL_BLOCK_DIMS];
+			double		top_4b_ip_var = 0.0;
+			double		mean_rem_norm2 = rem_var / n_val;
+			const double sig_l1 = 0.7555;
+			double		res_l1_ip_var = (sig_l1 * sig_l1 / (double) d_rot) * mean_rem_norm2 * mean_rem_norm2;
+
+			for (int i = val_start; i < ns; i++)
+			{
+				float		max_abs = 0.0f;
+
+				HnswSpectralCvtFp16ToF32Avx2(rel->reservoir_fp16[i], hnsw_sp_row, dim);
+				if (new_use_mu)
+					for (int j = 0; j < dim; j++)
+						hnsw_sp_row[j] -= hnsw_sp_mu[j];
+				for (int j = 0; j < HNSW_SPECTRAL_BLOCK_DIMS; j++)
+				{
+					float		c = HnswSpectralDotF32Avx2(hnsw_sp_row, hnsw_sp_Q[order[j]], dim);
+					float		ac = fabsf(c);
+
+					blk0_c[j] = c;
+					if (ac > max_abs)
+						max_abs = ac;
+				}
+				if (max_abs > 1e-12f)
+				{
+					float		scale_q = HnswSpectralFp16BitsToF32Avx2(
+						HnswSpectralF32ToFp16BitsAvx2(max_abs / 7.5f));
+
+					if (scale_q > 0.0f && isfinite(scale_q))
+					{
+						float		inv = 1.0f / scale_q;
+
+						for (int j = 0; j < HNSW_SPECTRAL_BLOCK_DIMS; j++)
+						{
+							float		q4 = floorf(blk0_c[j] * inv + 8.0f);
+							double		err;
+
+							if (q4 < 0.0f)
+								q4 = 0.0f;
+							else if (q4 > 15.0f)
+								q4 = 15.0f;
+							err = (double) ((q4 - 7.5f) * scale_q - blk0_c[j]);
+							blk0_err_var[j] += err * err;
+						}
+					}
+				}
+			}
+
+			for (int j = 0; j < HNSW_SPECTRAL_BLOCK_DIMS; j++)
+				top_4b_ip_var += (var_by_axis[order[j]] / n_val) * (blk0_err_var[j] / n_val);
+			chosen_block0_i8 = (top_4b_ip_var > res_l1_ip_var);
+
+			/* 6. Copy sorted top chosen_r rows and run 2-pass refinement on 100% of samples */
+			{
+				int			chosen_r = chosen_blocks * HNSW_SPECTRAL_BLOCK_DIMS;
+
+				for (int new_k = 0; new_k < chosen_r; new_k++)
+					memcpy(hnsw_sp_Y[new_k], hnsw_sp_Q[order[new_k]], (Size) dim * sizeof(float));
+				for (int new_k = 0; new_k < chosen_r; new_k++)
+					memcpy(hnsw_sp_Q[new_k], hnsw_sp_Y[new_k], (Size) dim * sizeof(float));
+
+				if (n_train < ns)
+				{
+					for (int iter = 0; iter < 2; iter++)
+					{
+						for (int k = 0; k < chosen_r; k++)
+							memset(hnsw_sp_Y[k], 0, (Size) dim * sizeof(float));
+						for (int i = 0; i < ns; i++)
+						{
+							HnswSpectralCvtFp16ToF32Avx2(rel->reservoir_fp16[i], hnsw_sp_row, dim);
+							if (new_use_mu)
+								for (int j = 0; j < dim; j++)
+									hnsw_sp_row[j] -= hnsw_sp_mu[j];
+							for (int k = 0; k < chosen_r; k++)
+							{
+								float		proj = HnswSpectralDotF32Avx2(hnsw_sp_row, hnsw_sp_Q[k], dim);
+
+								if (proj != 0.0f)
+									HnswSpectralAxpyF32Avx2(hnsw_sp_Y[k], proj, hnsw_sp_row, dim);
+							}
+						}
+						for (int k = 0; k < chosen_r; k++)
+							memcpy(hnsw_sp_Q[k], hnsw_sp_Y[k], (Size) dim * sizeof(float));
+						HnswSpectralMgsOrthonormalizeAvx2(hnsw_sp_Q, chosen_r, dim);
+					}
+				}
+				else
+				{
+					HnswSpectralMgsOrthonormalizeAvx2(hnsw_sp_Q, chosen_r, dim);
+				}
+			}
+		}
 	}
 
-	eta = HnswSpectralEvalEnergyAvx2(rel, ns, dim, hnsw_sp_Q, hnsw_sp_mu, &e_tot);
-	next_idx = rel->curr_epoch % HNSW_SPECTRAL_MAX_EPOCHS;
-	ep = &rel->epochs[next_idx];
-	ep->valid = false;
-	pg_write_barrier();
+	{
+		bool		new_r_active = (chosen_blocks > 0);
 
-	ep->epoch_id = rel->curr_epoch + 1U;
-	ep->r_active = (eta >= tau);
-	ep->use_mu = (norm2_mu > 1e-12f);
-	ep->norm2_mu = norm2_mu;
-	ep->eta_captured = eta;
+		/*
+		 * Avoid retiring valid epochs when an isotropic/high-rank relation stays
+		 * in r_active == false mode with a stable mean vector.
+		 */
+		if (rel->curr_epoch >= 3U && rel->epochs[rel->active_epoch_idx].valid)
+		{
+			const HnswSpectralEpochData *cur = &rel->epochs[rel->active_epoch_idx];
+
+			if (!cur->r_active && !new_r_active && cur->use_mu == new_use_mu)
+			{
+				float		diff2 = 0.0f;
+
+				if (new_use_mu)
+				{
+					HnswSpectralCvtFp16ToF32Avx2(cur->mu_fp16, hnsw_sp_row, dim);
+					for (int j = 0; j < dim; j++)
+					{
+						float		d = hnsw_sp_mu[j] - hnsw_sp_row[j];
+
+						diff2 += d * d;
+					}
+				}
+				if (diff2 <= 0.15f * Max(cur->norm2_mu, (float) (val_total_var / (double) Max(1, val_cnt)) + 1e-6f))
+					return;
+			}
+		}
+
+		next_idx = rel->curr_epoch % HNSW_SPECTRAL_MAX_EPOCHS;
+		ep = &rel->epochs[next_idx];
+		ep->valid = false;
+		pg_write_barrier();
+
+		ep->epoch_id = rel->curr_epoch + 1U;
+		ep->r_active = new_r_active;
+		ep->use_mu = new_use_mu;
+		ep->num_pca_blocks = (uint8) chosen_blocks;
+		ep->block0_i8 = chosen_block0_i8;
+		ep->norm2_mu = norm2_mu;
+		ep->eta_captured = eta;
+	}
 	HnswSpectralCvtF32ToFp16Avx2(hnsw_sp_mu, ep->mu_fp16, dim);
 	if (ep->r_active)
 	{
-		for (int k = 0; k < HNSW_SPECTRAL_RANK; k++)
+		int			chosen_r = (int) ep->num_pca_blocks * HNSW_SPECTRAL_BLOCK_DIMS;
+
+		for (int k = 0; k < chosen_r; k++)
 			HnswSpectralCvtF32ToFp16Avx2(hnsw_sp_Q[k], ep->U_r_fp16[k], dim);
 	}
 	pg_write_barrier();
@@ -2070,21 +2557,27 @@ HnswSpectralSubVecAvx2(const float *a, const float *b, float *out, int dim)
 HNSW_DIST_FILTER_TARGET_AVX2
 static void
 HnswSpectralProjectAndSubtractAvx2(const float *x_in,
-								   const float basis[HNSW_SPECTRAL_RANK][HNSW_DIST_FILTER_MAX_DIM],
-								   int dim, float *top_out, float *res_out,
-								   float scale_deq, const int8 *top_i8)
+								   const float *basis, int stride,
+								   int dim, int rank, float *top_out, float *res_out)
 {
-	/* Compute top_out[0..31] 8 rows at a time to halve x_in memory passes */
-	for (int k = 0; k < HNSW_SPECTRAL_RANK; k += 8)
+	if (res_out != NULL)
+		memcpy(res_out, x_in, (Size) dim * sizeof(float));
+
+	/*
+	 * Fused 8-row tile: dot x_in with u[k..k+7] and immediately subtract
+	 * top[k..k+7] * u[k..k+7] from res_out while all 8 rows (~25 KB) stay
+	 * L1D-resident (halves U_r memory traffic and eliminates L1D set conflicts).
+	 */
+	for (int k = 0; k < rank; k += 8)
 	{
-		const float *u0 = basis[k + 0];
-		const float *u1 = basis[k + 1];
-		const float *u2 = basis[k + 2];
-		const float *u3 = basis[k + 3];
-		const float *u4 = basis[k + 4];
-		const float *u5 = basis[k + 5];
-		const float *u6 = basis[k + 6];
-		const float *u7 = basis[k + 7];
+		const float *u0 = basis + (Size) (k + 0) * stride;
+		const float *u1 = basis + (Size) (k + 1) * stride;
+		const float *u2 = basis + (Size) (k + 2) * stride;
+		const float *u3 = basis + (Size) (k + 3) * stride;
+		const float *u4 = basis + (Size) (k + 4) * stride;
+		const float *u5 = basis + (Size) (k + 5) * stride;
+		const float *u6 = basis + (Size) (k + 6) * stride;
+		const float *u7 = basis + (Size) (k + 7) * stride;
 		__m256		a0 = _mm256_setzero_ps();
 		__m256		a1 = _mm256_setzero_ps();
 		__m256		a2 = _mm256_setzero_ps();
@@ -2136,30 +2629,17 @@ HnswSpectralProjectAndSubtractAvx2(const float *x_in,
 		}
 		for (int r = 0; r < 8; r++)
 			top_out[k + r] = s[r];
-	}
 
-	if (res_out != NULL && top_i8 == NULL)
-	{
-		memcpy(res_out, x_in, (Size) dim * sizeof(float));
-		for (int k = 0; k < HNSW_SPECTRAL_RANK; k += 8)
+		if (res_out != NULL)
 		{
-			__m256		v0 = _mm256_set1_ps(top_out[k + 0]);
-			__m256		v1 = _mm256_set1_ps(top_out[k + 1]);
-			__m256		v2 = _mm256_set1_ps(top_out[k + 2]);
-			__m256		v3 = _mm256_set1_ps(top_out[k + 3]);
-			__m256		v4 = _mm256_set1_ps(top_out[k + 4]);
-			__m256		v5 = _mm256_set1_ps(top_out[k + 5]);
-			__m256		v6 = _mm256_set1_ps(top_out[k + 6]);
-			__m256		v7 = _mm256_set1_ps(top_out[k + 7]);
-			const float *u0 = basis[k + 0];
-			const float *u1 = basis[k + 1];
-			const float *u2 = basis[k + 2];
-			const float *u3 = basis[k + 3];
-			const float *u4 = basis[k + 4];
-			const float *u5 = basis[k + 5];
-			const float *u6 = basis[k + 6];
-			const float *u7 = basis[k + 7];
-			int			i;
+			__m256		v0 = _mm256_set1_ps(s[0]);
+			__m256		v1 = _mm256_set1_ps(s[1]);
+			__m256		v2 = _mm256_set1_ps(s[2]);
+			__m256		v3 = _mm256_set1_ps(s[3]);
+			__m256		v4 = _mm256_set1_ps(s[4]);
+			__m256		v5 = _mm256_set1_ps(s[5]);
+			__m256		v6 = _mm256_set1_ps(s[6]);
+			__m256		v7 = _mm256_set1_ps(s[7]);
 
 			for (i = 0; i + 8 <= dim; i += 8)
 			{
@@ -2176,62 +2656,221 @@ HnswSpectralProjectAndSubtractAvx2(const float *x_in,
 				_mm256_storeu_ps(res_out + i, vr);
 			}
 			for (; i < dim; i++)
-				res_out[i] -= top_out[k + 0] * u0[i] + top_out[k + 1] * u1[i] +
-					top_out[k + 2] * u2[i] + top_out[k + 3] * u3[i] +
-					top_out[k + 4] * u4[i] + top_out[k + 5] * u5[i] +
-					top_out[k + 6] * u6[i] + top_out[k + 7] * u7[i];
+				res_out[i] -= s[0] * u0[i] + s[1] * u1[i] +
+					s[2] * u2[i] + s[3] * u3[i] +
+					s[4] * u4[i] + s[5] * u5[i] +
+					s[6] * u6[i] + s[7] * u7[i];
 		}
 	}
-	(void) scale_deq;
 }
 
 HNSW_DIST_FILTER_TARGET_AVX2
-static void
-HnswSpectralSubtractI8Avx2(const float *x_in,
-						   const float basis[HNSW_SPECTRAL_RANK][HNSW_DIST_FILTER_MAX_DIM],
-						   int dim, float scale_top, const int8 *top_i8, float *res_out)
+static inline uint32
+HnswSpectralPackTopBlocksAvx2(const float *x_top, uint8 num_pca_blocks,
+							  bool block0_i8, uint8 *dst)
 {
-	memcpy(res_out, x_in, (Size) dim * sizeof(float));
-	for (int k = 0; k < HNSW_SPECTRAL_RANK; k += 8)
+	uint32		blk_off = 0U;
+
+	for (uint8 b = 0; b < num_pca_blocks; b++)
 	{
-		__m256		v0 = _mm256_set1_ps((float) top_i8[k + 0] * scale_top);
-		__m256		v1 = _mm256_set1_ps((float) top_i8[k + 1] * scale_top);
-		__m256		v2 = _mm256_set1_ps((float) top_i8[k + 2] * scale_top);
-		__m256		v3 = _mm256_set1_ps((float) top_i8[k + 3] * scale_top);
-		__m256		v4 = _mm256_set1_ps((float) top_i8[k + 4] * scale_top);
-		__m256		v5 = _mm256_set1_ps((float) top_i8[k + 5] * scale_top);
-		__m256		v6 = _mm256_set1_ps((float) top_i8[k + 6] * scale_top);
-		__m256		v7 = _mm256_set1_ps((float) top_i8[k + 7] * scale_top);
-		const float *u0 = basis[k + 0];
-		const float *u1 = basis[k + 1];
-		const float *u2 = basis[k + 2];
-		const float *u3 = basis[k + 3];
-		const float *u4 = basis[k + 4];
-		const float *u5 = basis[k + 5];
-		const float *u6 = basis[k + 6];
-		const float *u7 = basis[k + 7];
-		int			i;
+		const float *blk_c = x_top + (int) b * HNSW_SPECTRAL_BLOCK_DIMS;
+		float		max_abs = 0.0f;
 
-		for (i = 0; i + 8 <= dim; i += 8)
+		for (int j = 0; j < HNSW_SPECTRAL_BLOCK_DIMS; j++)
 		{
-			__m256		vr = _mm256_loadu_ps(res_out + i);
+			float		av = fabsf(blk_c[j]);
 
-			vr = _mm256_fnmadd_ps(v0, _mm256_loadu_ps(u0 + i), vr);
-			vr = _mm256_fnmadd_ps(v1, _mm256_loadu_ps(u1 + i), vr);
-			vr = _mm256_fnmadd_ps(v2, _mm256_loadu_ps(u2 + i), vr);
-			vr = _mm256_fnmadd_ps(v3, _mm256_loadu_ps(u3 + i), vr);
-			vr = _mm256_fnmadd_ps(v4, _mm256_loadu_ps(u4 + i), vr);
-			vr = _mm256_fnmadd_ps(v5, _mm256_loadu_ps(u5 + i), vr);
-			vr = _mm256_fnmadd_ps(v6, _mm256_loadu_ps(u6 + i), vr);
-			vr = _mm256_fnmadd_ps(v7, _mm256_loadu_ps(u7 + i), vr);
-			_mm256_storeu_ps(res_out + i, vr);
+			if (av > max_abs)
+				max_abs = av;
 		}
-		for (; i < dim; i++)
-			res_out[i] -= ((float) top_i8[k + 0] * u0[i] + (float) top_i8[k + 1] * u1[i] +
-						   (float) top_i8[k + 2] * u2[i] + (float) top_i8[k + 3] * u3[i] +
-						   (float) top_i8[k + 4] * u4[i] + (float) top_i8[k + 5] * u5[i] +
-						   (float) top_i8[k + 6] * u6[i] + (float) top_i8[k + 7] * u7[i]) * scale_top;
+
+		if (b == 0 && block0_i8)
+		{
+			if (max_abs > 1e-12f)
+			{
+				uint16		sc_h = HnswSpectralF32ToFp16BitsAvx2(max_abs / 127.0f);
+				float		scale_q = HnswSpectralFp16BitsToF32Avx2(sc_h);
+
+				if (scale_q > 0.0f && isfinite(scale_q))
+				{
+					float		inv = 1.0f / scale_q;
+
+					memcpy(dst + blk_off, &sc_h, sizeof(uint16));
+					for (int j = 0; j < HNSW_SPECTRAL_BLOCK_DIMS; j++)
+					{
+						int32		q8 = (int32) lrintf(blk_c[j] * inv);
+
+						if (q8 < -127)
+							q8 = -127;
+						else if (q8 > 127)
+							q8 = 127;
+						dst[blk_off + 2U + j] = (uint8) (int8) q8;
+					}
+					blk_off += HNSW_SPECTRAL_BLOCK_I8_BYTES;
+					continue;
+				}
+			}
+			memset(dst + blk_off, 0, HNSW_SPECTRAL_BLOCK_I8_BYTES);
+			blk_off += HNSW_SPECTRAL_BLOCK_I8_BYTES;
+		}
+		else
+		{
+			if (max_abs > 1e-12f)
+			{
+				uint16		sc_h = HnswSpectralF32ToFp16BitsAvx2(max_abs / 7.5f);
+				float		scale_q = HnswSpectralFp16BitsToF32Avx2(sc_h);
+
+				if (scale_q > 0.0f && isfinite(scale_q))
+				{
+					float		inv = 1.0f / scale_q;
+
+					memcpy(dst + blk_off, &sc_h, sizeof(uint16));
+					for (int j = 0; j < 16; j++)
+					{
+						float		flo = floorf(blk_c[j] * inv + 8.0f);
+						float		fhi = floorf(blk_c[16 + j] * inv + 8.0f);
+
+						if (flo < 0.0f)
+							flo = 0.0f;
+						else if (flo > 15.0f)
+							flo = 15.0f;
+						if (fhi < 0.0f)
+							fhi = 0.0f;
+						else if (fhi > 15.0f)
+							fhi = 15.0f;
+						dst[blk_off + 2U + j] = (uint8) (((uint8) flo & 0x0FU) | ((uint8) fhi << 4));
+					}
+					blk_off += HNSW_SPECTRAL_BLOCK_I4_BYTES;
+					continue;
+				}
+			}
+			memset(dst + blk_off, 0, HNSW_SPECTRAL_BLOCK_I4_BYTES);
+			blk_off += HNSW_SPECTRAL_BLOCK_I4_BYTES;
+		}
 	}
+	return blk_off;
+}
+
+static inline uint8
+HnswSpectralDfBlocks(uint8 num_pca_blocks, bool block0_i8, int res_bytes)
+{
+	uint8		b = 1;
+	int			base_lines;
+
+	if (num_pca_blocks == 0)
+		return 0;
+	base_lines = (64 + (int) HnswSpectralTopBytes(1, block0_i8) + res_bytes + 63) >> 6;
+	while (b < num_pca_blocks)
+	{
+		int			next_lines = (64 + (int) HnswSpectralTopBytes((uint8) (b + 1), block0_i8) + res_bytes + 63) >> 6;
+
+		if (next_lines > base_lines)
+			break;
+		b++;
+	}
+	return b;
+}
+
+HNSW_DIST_FILTER_TARGET_AVX2
+static inline float
+HnswSpectralDotF32I4Block32Avx2(const float *q32, const uint8 *nibbles16)
+{
+	__m128i		raw = _mm_loadu_si128((const __m128i *) nibbles16);
+	__m128i		mask = _mm_set1_epi8(0x0f);
+	__m128i		lo16 = _mm_and_si128(raw, mask);
+	__m128i		hi16 = _mm_and_si128(_mm_srli_epi16(raw, 4), mask);
+	__m128i		lo16_hi = _mm_srli_si128(lo16, 8);
+	__m128i		hi16_hi = _mm_srli_si128(hi16, 8);
+	__m256		acc0 = _mm256_mul_ps(_mm256_loadu_ps(q32 + 0),
+									 _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo16)));
+	__m256		acc1 = _mm256_mul_ps(_mm256_loadu_ps(q32 + 8),
+									 _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo16_hi)));
+	__m128		s128;
+	__m128		shuf;
+
+	acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(q32 + 16),
+						   _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi16)), acc0);
+	acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(q32 + 24),
+						   _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi16_hi)), acc1);
+	acc0 = _mm256_add_ps(acc0, acc1);
+	s128 = _mm_add_ps(_mm256_castps256_ps128(acc0), _mm256_extractf128_ps(acc0, 1));
+	shuf = _mm_movehdup_ps(s128);
+	s128 = _mm_add_ps(s128, shuf);
+	shuf = _mm_movehl_ps(shuf, s128);
+	return _mm_cvtss_f32(_mm_add_ss(s128, shuf));
+}
+
+HNSW_DIST_FILTER_TARGET_AVX2
+static inline float
+HnswSpectralDotF32I8Block32Avx2(const float *q32, const int8 *xi32)
+{
+	__m256		acc0 = _mm256_mul_ps(_mm256_loadu_ps(q32 + 0),
+									 _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *) (xi32 + 0)))));
+	__m256		acc1 = _mm256_mul_ps(_mm256_loadu_ps(q32 + 8),
+									 _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *) (xi32 + 8)))));
+	__m128		s128;
+	__m128		shuf;
+
+	acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(q32 + 16),
+						   _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *) (xi32 + 16)))),
+						   acc0);
+	acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(q32 + 24),
+						   _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *) (xi32 + 24)))),
+						   acc1);
+	acc0 = _mm256_add_ps(acc0, acc1);
+	s128 = _mm_add_ps(_mm256_castps256_ps128(acc0), _mm256_extractf128_ps(acc0, 1));
+	shuf = _mm_movehdup_ps(s128);
+	s128 = _mm_add_ps(s128, shuf);
+	shuf = _mm_movehl_ps(shuf, s128);
+	return _mm_cvtss_f32(_mm_add_ss(s128, shuf));
+}
+
+HNSW_DIST_FILTER_TARGET_AVX2
+static inline float
+HnswSpectralEvalTopBlocksAvx2(const HnswSpectralQueryEpoch *qp,
+							  const uint8 *top_ptr,
+							  uint8 num_blocks,
+							  bool block0_i8,
+							  float *var_dot_top_out)
+{
+	float		dot_top = 0.0f;
+	float		var_top = 0.0f;
+	uint32		blk_off = 0U;
+
+	for (uint8 b = 0; b < num_blocks; b++)
+	{
+		uint16		sc_bits;
+
+		memcpy(&sc_bits, top_ptr + blk_off, sizeof(uint16));
+		if (b == 0 && block0_i8)
+		{
+			if (sc_bits != 0)
+			{
+				float		scale = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) sc_bits)));
+				float		raw = HnswSpectralDotF32I8Block32Avx2(qp->q_top_f32,
+																  (const int8 *) (top_ptr + blk_off + 2U));
+
+				dot_top += scale * raw;
+				var_top += qp->q_top_blk_norm2[0] * scale * scale * (1.0f / 12.0f);
+			}
+			blk_off += HNSW_SPECTRAL_BLOCK_I8_BYTES;
+		}
+		else
+		{
+			if (sc_bits != 0)
+			{
+				float		scale = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) sc_bits)));
+				float		raw = HnswSpectralDotF32I4Block32Avx2(qp->q_top_f32 + (int) b * HNSW_SPECTRAL_BLOCK_DIMS,
+																  top_ptr + blk_off + 2U);
+
+				dot_top += scale * (raw - 7.5f * qp->sum_q_top_blocks[b]);
+				var_top += qp->q_top_blk_norm2[b] * scale * scale * (1.0f / 12.0f);
+			}
+			blk_off += HNSW_SPECTRAL_BLOCK_I4_BYTES;
+		}
+	}
+	*var_dot_top_out = var_top;
+	return dot_top;
 }
 
 HNSW_DIST_FILTER_TARGET_AVX2
@@ -2240,20 +2879,26 @@ HnswSpectralEnsureLocalCacheAvx2(Oid dbOid, RelFileNumber relNode, int dim,
 								 const HnswSpectralEpochData *ep)
 {
 	uint32		slot = ep->epoch_id % HNSW_SPECTRAL_MAX_EPOCHS;
+	int			rank = (int) ep->num_pca_blocks * HNSW_SPECTRAL_BLOCK_DIMS;
+	int			stride = ((dim + 7) & ~7) + 8;
 
 	if (likely(hnsw_sp_cache_db[slot] == dbOid && hnsw_sp_cache_rel[slot] == relNode &&
-			   hnsw_sp_cache_epoch[slot] == ep->epoch_id))
+			   hnsw_sp_cache_epoch[slot] == ep->epoch_id &&
+			   hnsw_sp_cache_stride[slot] == stride))
 		return slot;
 	if (ep->use_mu)
 		HnswSpectralCvtFp16ToF32Avx2(ep->mu_fp16, hnsw_sp_cache_mu[slot], dim);
-	if (ep->r_active)
+	if (ep->r_active && rank > 0)
 	{
-		for (int k = 0; k < HNSW_SPECTRAL_RANK; k++)
-			HnswSpectralCvtFp16ToF32Avx2(ep->U_r_fp16[k], hnsw_sp_cache_Ur[slot][k], dim);
+		for (int k = 0; k < rank; k++)
+			HnswSpectralCvtFp16ToF32Avx2(ep->U_r_fp16[k],
+										 hnsw_sp_cache_Ur[slot] + (Size) k * stride,
+										 dim);
 	}
 	hnsw_sp_cache_db[slot] = dbOid;
 	hnsw_sp_cache_rel[slot] = relNode;
 	hnsw_sp_cache_epoch[slot] = ep->epoch_id;
+	hnsw_sp_cache_stride[slot] = stride;
 	return slot;
 }
 
@@ -2320,36 +2965,49 @@ HnswSpectralObserveVectorAvx2(Oid dbOid, RelFileNumber relNode, uint16 dim, cons
 	}
 	HnswSpectralCvtF32ToFp16Avx2(x_vec, rel->reservoir_fp16[slot_idx], (int) dim);
 
-	/* Clean 2-stage warmup at 256 and 512, then rare drift-check every 32768 inserts */
-	if ((rel->curr_epoch == 0 && rel->res_count >= 256) ||
-		(rel->curr_epoch == 1 && rel->res_count >= 512) ||
-		(seen - (uint64) rel->last_recompute_seen >= 32768ULL))
+	/* 3-stage warmup (256, 512, 2048) then periodic drift/activation check */
 	{
-		bool		need_recompute = (rel->curr_epoch < 2);
+		uint64		check_interval = (rel->curr_epoch >= 3U &&
+									  rel->epochs[rel->active_epoch_idx].valid &&
+									  !rel->epochs[rel->active_epoch_idx].r_active)
+			? 131072ULL : 32768ULL;
 
-		if (!need_recompute && rel->epochs[rel->active_epoch_idx].valid)
+		if ((rel->curr_epoch == 0 && rel->res_count >= 256) ||
+			(rel->curr_epoch == 1 && rel->res_count >= 512) ||
+			(rel->curr_epoch == 2 && seen >= 2048ULL) ||
+			(seen - (uint64) rel->last_recompute_seen >= check_interval))
 		{
-			const HnswSpectralEpochData *cur = &rel->epochs[rel->active_epoch_idx];
-			float		e_tot = 0.0f;
-			float		tau = ((int) dim <= 384) ? 0.45f : 0.22f;
+			bool		need_recompute = (rel->curr_epoch < 3);
 
-			if (cur->r_active)
+			if (!need_recompute && rel->epochs[rel->active_epoch_idx].valid)
 			{
-				float		eta_now;
+				const HnswSpectralEpochData *cur = &rel->epochs[rel->active_epoch_idx];
+				int			rank = (int) cur->num_pca_blocks * HNSW_SPECTRAL_BLOCK_DIMS;
+				float		e_tot = 0.0f;
+				float		tau = 0.08f;
 
-				HnswSpectralCvtFp16ToF32Avx2(cur->mu_fp16, hnsw_sp_mu, (int) dim);
-				for (int k = 0; k < HNSW_SPECTRAL_RANK; k++)
-					HnswSpectralCvtFp16ToF32Avx2(cur->U_r_fp16[k], hnsw_sp_Q[k], (int) dim);
-				eta_now = HnswSpectralEvalEnergyAvx2(rel, (int) rel->res_count, (int) dim,
-													 hnsw_sp_Q, hnsw_sp_mu, &e_tot);
-				if (eta_now < tau * 0.70f || eta_now < cur->eta_captured * 0.65f)
+				if (cur->r_active && rank > 0)
+				{
+					float		eta_now;
+
+					HnswSpectralCvtFp16ToF32Avx2(cur->mu_fp16, hnsw_sp_mu, (int) dim);
+					for (int k = 0; k < rank; k++)
+						HnswSpectralCvtFp16ToF32Avx2(cur->U_r_fp16[k], hnsw_sp_Q[k], (int) dim);
+					eta_now = HnswSpectralEvalEnergyAvx2(rel, (int) rel->res_count, (int) dim,
+														 rank, hnsw_sp_Q, hnsw_sp_mu, &e_tot);
+					if (eta_now < tau * 0.70f || eta_now < cur->eta_captured * 0.65f)
+						need_recompute = true;
+				}
+				else
+				{
 					need_recompute = true;
+				}
 			}
-		}
 
-		rel->last_recompute_seen = (uint32) seen;
-		if (need_recompute)
-			HnswSpectralRecomputeBasisAvx2(rel);
+			rel->last_recompute_seen = (uint32) seen;
+			if (need_recompute)
+				HnswSpectralRecomputeBasisAvx2(rel);
+		}
 	}
 
 	pg_write_barrier();
@@ -2588,6 +3246,291 @@ HnswSpectralPackTierPlaneAvx2(const float *x_rot, int padded, int plane_bytes,
 	*norm2_out = norm2;
 }
 
+/*
+ * Pack MorphCache 1-bit residual plane to exact target_bytes (zero tail padding).
+ * For full 32B chunks, packs 8x32 bit-interleaved slices via AVX2.
+ * For a final partial chunk of rem_bytes (1..31):
+ *   - If this chunk reaches padded and (padded - base) == rem_bytes * 8 (e.g. 784d
+ *     L1 = 112B where chunk 3 has 128 coords in 16 bytes), packs those coords densely
+ *     into bytes 0..rem_bytes-1 across slices 0..7.
+ *   - Otherwise (sub-bit prefix inside a full 256-coord chunk, e.g. Q50=56B or Q25=28B),
+ *     packs bytes 0..rem_bytes-1 across slices 0..7 from x_rot[base + sl*32 + byte_i],
+ *     producing bit-for-bit identical bytes to truncating a full L1 plane!
+ */
+HNSW_DIST_FILTER_TARGET_AVX2
+static inline void
+HnswSpectralPack1BitBytesAvx2(const float *x_rot, int padded, int target_bytes,
+							  uint8 *out_bits, float *raw_ip_out)
+{
+	const __m256 abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+	const __m256 vzero = _mm256_setzero_ps();
+	__m256		vip = _mm256_setzero_ps();
+	float		tmpf[8];
+	float		raw_ip = 0.0f;
+	int			full_chunks = target_bytes >> 5;
+	int			rem_bytes = target_bytes & 31;
+
+	for (int c = 0; c < full_chunks; c++)
+	{
+		int			base = c << 8;
+		uint8	   *dst = out_bits + (c << 5);
+		__m256i		u[8];
+		__m256i		packed;
+
+		for (int sl = 0; sl < 8; sl++)
+		{
+			const float *p = x_rot + base + (sl << 5);
+			__m256		v0 = _mm256_loadu_ps(p + 0);
+			__m256		v1 = _mm256_loadu_ps(p + 8);
+			__m256		v2 = _mm256_loadu_ps(p + 16);
+			__m256		v3 = _mm256_loadu_ps(p + 24);
+			__m256i		m0 = _mm256_srli_epi32(_mm256_castps_si256(_mm256_cmp_ps(v0, vzero, _CMP_GE_OQ)), 31);
+			__m256i		m1 = _mm256_srli_epi32(_mm256_castps_si256(_mm256_cmp_ps(v1, vzero, _CMP_GE_OQ)), 31);
+			__m256i		m2 = _mm256_srli_epi32(_mm256_castps_si256(_mm256_cmp_ps(v2, vzero, _CMP_GE_OQ)), 31);
+			__m256i		m3 = _mm256_srli_epi32(_mm256_castps_si256(_mm256_cmp_ps(v3, vzero, _CMP_GE_OQ)), 31);
+
+			vip = _mm256_add_ps(vip, _mm256_and_ps(v0, abs_mask));
+			vip = _mm256_add_ps(vip, _mm256_and_ps(v1, abs_mask));
+			vip = _mm256_add_ps(vip, _mm256_and_ps(v2, abs_mask));
+			vip = _mm256_add_ps(vip, _mm256_and_ps(v3, abs_mask));
+			u[sl] = HnswSpectralPackSliceBits32Avx2(m0, m1, m2, m3);
+		}
+
+		packed = _mm256_or_si256(
+			_mm256_or_si256(
+				_mm256_or_si256(u[0], _mm256_slli_epi16(u[1], 1)),
+				_mm256_or_si256(_mm256_slli_epi16(u[2], 2), _mm256_slli_epi16(u[3], 3))),
+			_mm256_or_si256(
+				_mm256_or_si256(_mm256_slli_epi16(u[4], 4), _mm256_slli_epi16(u[5], 5)),
+				_mm256_or_si256(_mm256_slli_epi16(u[6], 6), _mm256_slli_epi16(u[7], 7))));
+		_mm256_storeu_si256((__m256i *) dst, packed);
+	}
+
+	if (rem_bytes > 0)
+	{
+		int			base = full_chunks << 8;
+		int			rem_padded = padded - base;
+		int			stride = (rem_padded < 256 && rem_padded == (rem_bytes << 3)) ? rem_bytes : 32;
+		uint8	   *dst = out_bits + (full_chunks << 5);
+
+		memset(dst, 0, (Size) rem_bytes);
+		for (int sl = 0; sl < 8; sl++)
+		{
+			const float *p = x_rot + base + sl * stride;
+
+			for (int byte_i = 0; byte_i < rem_bytes; byte_i++)
+			{
+				float		v = p[byte_i];
+
+				raw_ip += fabsf(v);
+				if (v >= 0.0f)
+					dst[byte_i] |= (uint8) (1U << sl);
+			}
+		}
+	}
+
+	_mm256_storeu_ps(tmpf, vip);
+	for (int k = 0; k < 8; k++)
+		raw_ip += tmpf[k];
+
+	*raw_ip_out = raw_ip;
+}
+
+/*
+ * Pack MorphCache 2nd-bit (L2) plane to exact l1_bytes = padded / 8 (zero tail padding).
+ * Matches HnswSpectralPack1BitBytesAvx2's dense final-chunk layout for non-256-multiple dims.
+ */
+HNSW_DIST_FILTER_TARGET_AVX2
+static inline void
+HnswSpectralPackMorphCacheL2BytesAvx2(const float *x_rot, int padded, int target_bytes,
+								float delta, uint8 *out_bits,
+								float *raw_ip_out, float *norm2_out)
+{
+	const float center = 1.5f;
+	const int	bit_shift = 2;
+	const float inv_delta = (delta > 1e-20f) ? (1.0f / delta) : 0.0f;
+	const __m256 abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+	const __m256 vzero = _mm256_setzero_ps();
+	const __m256 vinv_d = _mm256_set1_ps(inv_delta);
+	const __m256 vf7 = _mm256_set1_ps(7.0f);
+	const __m256 vcenter = _mm256_set1_ps(center);
+	const __m256i v1 = _mm256_set1_epi32(1);
+	const __m256i v7 = _mm256_set1_epi32(7);
+	const __m256i v8 = _mm256_set1_epi32(8);
+	__m256		vip = _mm256_setzero_ps();
+	__m256		vn2 = _mm256_setzero_ps();
+	float		tmpf[8];
+	float		raw_ip = 0.0f;
+	float		norm2 = 0.0f;
+	int			full_chunks = target_bytes >> 5;
+	int			rem_bytes = target_bytes & 31;
+
+	for (int c = 0; c < full_chunks; c++)
+	{
+		int			base = c << 8;
+		uint8	   *dst = out_bits + (c << 5);
+		__m256i		u_plane[8];
+		__m256i		packed;
+
+		for (int sl = 0; sl < 8; sl++)
+		{
+			const float *p = x_rot + base + (sl << 5);
+			__m256i		m[4];
+
+			for (int q = 0; q < 4; q++)
+			{
+				__m256		v = _mm256_loadu_ps(p + (q << 3));
+				__m256		va = _mm256_and_ps(v, abs_mask);
+				__m256		scaled = _mm256_min_ps(_mm256_mul_ps(va, vinv_d), vf7);
+				__m256i		bin_pos = _mm256_cvttps_epi32(scaled);
+				__m256i		cmp_pos = _mm256_castps_si256(_mm256_cmp_ps(v, vzero, _CMP_GE_OQ));
+				__m256i		u_pos = _mm256_add_epi32(v8, bin_pos);
+				__m256i		u_neg = _mm256_sub_epi32(v7, bin_pos);
+				__m256i		u4 = _mm256_blendv_epi8(u_neg, u_pos, cmp_pos);
+				__m256i		prefix = _mm256_srli_epi32(u4, bit_shift);
+				__m256		qh = _mm256_sub_ps(_mm256_cvtepi32_ps(prefix), vcenter);
+
+				vip = _mm256_fmadd_ps(v, qh, vip);
+				vn2 = _mm256_fmadd_ps(qh, qh, vn2);
+				m[q] = _mm256_and_si256(prefix, v1);
+			}
+
+			u_plane[sl] = HnswSpectralPackSliceBits32Avx2(m[0], m[1], m[2], m[3]);
+		}
+
+		packed = _mm256_or_si256(
+			_mm256_or_si256(
+				_mm256_or_si256(u_plane[0], _mm256_slli_epi16(u_plane[1], 1)),
+				_mm256_or_si256(_mm256_slli_epi16(u_plane[2], 2), _mm256_slli_epi16(u_plane[3], 3))),
+			_mm256_or_si256(
+				_mm256_or_si256(_mm256_slli_epi16(u_plane[4], 4), _mm256_slli_epi16(u_plane[5], 5)),
+				_mm256_or_si256(_mm256_slli_epi16(u_plane[6], 6), _mm256_slli_epi16(u_plane[7], 7))));
+		_mm256_storeu_si256((__m256i *) dst, packed);
+	}
+
+	if (rem_bytes > 0)
+	{
+		int			base = full_chunks << 8;
+		int			rem_padded = padded - base;
+		int			stride = (rem_padded < 256 && rem_padded == (rem_bytes << 3)) ? rem_bytes : 32;
+		uint8	   *dst = out_bits + (full_chunks << 5);
+
+		memset(dst, 0, (Size) rem_bytes);
+		for (int sl = 0; sl < 8; sl++)
+		{
+			const float *p = x_rot + base + sl * stride;
+
+			for (int byte_i = 0; byte_i < rem_bytes; byte_i++)
+			{
+				float		v = p[byte_i];
+				float		sc = fabsf(v) * inv_delta;
+				int			bin_pos = (sc >= 7.0f) ? 7 : (int) sc;
+				int			u4 = (v >= 0.0f) ? (8 + bin_pos) : (7 - bin_pos);
+				int			prefix = u4 >> bit_shift;
+				float		qh = (float) prefix - center;
+
+				raw_ip += v * qh;
+				norm2 += qh * qh;
+				if (prefix & 1)
+					dst[byte_i] |= (uint8) (1U << sl);
+			}
+		}
+	}
+
+	_mm256_storeu_ps(tmpf, vip);
+	for (int k = 0; k < 8; k++)
+		raw_ip += tmpf[k];
+	_mm256_storeu_ps(tmpf, vn2);
+	for (int k = 0; k < 8; k++)
+		norm2 += tmpf[k];
+
+	*raw_ip_out = raw_ip;
+	*norm2_out = norm2;
+}
+
+/*
+ * Finalize MorphCache query residual quantization:
+ *  - Repacks final partial chunk (when padded % 256 != 0, e.g. 784d -> 896) densely
+ *    into bytes 0..rem_bytes-1 across slices 0..7 so L1/L2 need zero tail padding.
+ *  - Precomputes exact C_q_tier[0..3] sums for Q25, Q50, L1, L2.
+ */
+static inline void
+HnswSpectralFinalizeRingQueryI8(int dim, int padded, HnswSpectralQueryEpoch *qp)
+{
+	if ((padded & 255) != 0)
+	{
+		int			base = padded & ~255;
+		int			rem_coords = padded - base;
+		int			rem_bytes = rem_coords >> 3;
+		int8		tail_copy[256];
+
+		memcpy(tail_copy, qp->q_res_i8 + base, (Size) rem_coords);
+		memset(qp->q_res_i8 + base, 0, 256);
+		for (int sl = 0; sl < 8; sl++)
+		{
+			for (int byte_i = 0; byte_i < rem_bytes; byte_i++)
+				qp->q_res_i8[base + (sl << 5) + byte_i] = tail_copy[sl * rem_bytes + byte_i];
+		}
+	}
+
+	qp->C_q_tier[HNSW_MORPHCACHE_TIER_L1] = qp->C_q;
+	qp->C_q_tier[HNSW_MORPHCACHE_TIER_L2] = qp->C_q;
+
+	/* Progressive chunk-aligned ~0.5-bit early-exit prefix for L1/L2 hits */
+	{
+		int			l1_bytes = padded >> 3;
+		int			full_chunks = l1_bytes >> 5;
+
+		if (full_chunks >= 2)
+		{
+			int			prog_chunks = (full_chunks + 1) >> 1;
+			int			prog_coords = prog_chunks << 8;
+			int32		cq_prog = 0;
+
+			for (int i = 0; i < prog_coords; i++)
+				cq_prog += (int32) qp->q_res_i8[i];
+			qp->prog_chunks1 = (uint16) prog_chunks;
+			qp->prog_scale_mult = (float) padded / (float) prog_coords;
+			qp->C_q_prog = cq_prog;
+		}
+		else
+		{
+			qp->prog_chunks1 = 0;
+			qp->prog_scale_mult = 1.0f;
+			qp->C_q_prog = qp->C_q;
+		}
+	}
+
+	for (uint8 t = HNSW_MORPHCACHE_TIER_Q25; t <= HNSW_MORPHCACHE_TIER_Q50; t++)
+	{
+		int			tb = (int) HnswMorphCacheTierResBytes(dim, t);
+		int			fc = tb >> 5;
+		int			rb = tb & 31;
+		int32		cq = 0;
+
+		if (tb == (padded >> 3))
+		{
+			qp->C_q_tier[t] = qp->C_q;
+			continue;
+		}
+		for (int i = 0; i < (fc << 8); i++)
+			cq += (int32) qp->q_res_i8[i];
+		if (rb > 0)
+		{
+			int			base = fc << 8;
+
+			for (int sl = 0; sl < 8; sl++)
+			{
+				const int8 *p = qp->q_res_i8 + base + (sl << 5);
+
+				for (int byte_i = 0; byte_i < rb; byte_i++)
+					cq += (int32) p[byte_i];
+			}
+		}
+		qp->C_q_tier[t] = cq;
+	}
+}
+
 HNSW_DIST_FILTER_TARGET_AVX2
 static bool
 HnswSpectralPrepareEpochAvx2(const HnswDistFilterQuery *sq,
@@ -2616,16 +3559,24 @@ HnswSpectralPrepareEpochAvx2(const HnswDistFilterQuery *sq,
 		/* Epoch 0 (before warmup completes): r = 0, no mu, pure progressive 1b->2b RaBitQ */
 		qp->epoch = 0;
 		qp->r_active = false;
+		qp->num_pca_blocks = 0;
+		qp->block0_i8 = false;
 		qp->q_uses_mu = false;
 		qp->q_dot_mu = 0.0f;
 		qp->norm2_mu = 0.0f;
-		qp->q_scale_top = 0.0f;
+		qp->q_top_ks2_norm2 = 0.0f;
+		qp->q_top_head_norm2 = 0.0f;
+		qp->q_top_tail_norm2 = 0.0f;
+		memset(qp->sum_q_top_blocks, 0, sizeof(qp->sum_q_top_blocks));
+		memset(qp->q_top_blk_norm2, 0, sizeof(qp->q_top_blk_norm2));
 		qp->q_res_norm2 = sq->norm2_q;
 		qp->q_res_ks2_norm2 = sq->ks2 * sq->norm2_q;
 		HnswDistFilterRotateVecAvx2(dim, sq->q_raw, q_rot, nchunks);
 		if (!HnswDistFilterQuantizeI8Avx2(q_rot, padded, nchunks1 * 256,
 										  qp->q_res_i8, &qp->q_scale_res, &qp->C_q))
 			return false;
+		if (sq->is_ring)
+			HnswSpectralFinalizeRingQueryI8(dim, padded, qp);
 		if (half_chunks1 > 0)
 		{
 			int32		cq05 = 0;
@@ -2642,7 +3593,14 @@ HnswSpectralPrepareEpochAvx2(const HnswDistFilterQuery *sq,
 
 	qp->epoch = ep->epoch_id;
 	qp->r_active = ep->r_active;
+	qp->num_pca_blocks = ep->r_active
+		? (sq->is_ring ? ep->num_pca_blocks
+					   : HnswSpectralDfBlocks(ep->num_pca_blocks, ep->block0_i8, (int) sq->res_bytes))
+		: 0;
+	qp->block0_i8 = (qp->num_pca_blocks > 0) ? ep->block0_i8 : false;
 	qp->norm2_mu = ep->norm2_mu;
+	memset(qp->sum_q_top_blocks, 0, sizeof(qp->sum_q_top_blocks));
+	memset(qp->q_top_blk_norm2, 0, sizeof(qp->q_top_blk_norm2));
 	{
 		uint32		cslot = HnswSpectralEnsureLocalCacheAvx2(sq->dbOid, sq->relNode, dim, ep);
 
@@ -2667,38 +3625,44 @@ HnswSpectralPrepareEpochAvx2(const HnswDistFilterQuery *sq,
 			memcpy(q_work, sq->q_raw, (Size) dim * sizeof(float));
 		}
 
-		if (ep->r_active)
+		if (qp->r_active && qp->num_pca_blocks > 0)
 		{
-			float		absmax_top = 0.0f;
-			float		inv_s;
+			int			nb = (int) qp->num_pca_blocks;
+			int			rank = nb * HNSW_SPECTRAL_BLOCK_DIMS;
+			float		q_top_norm2 = 0.0f;
 
-			HnswSpectralProjectAndSubtractAvx2(q_work, hnsw_sp_cache_Ur[cslot], dim,
-											   q_top, q_res, 0.0f, NULL);
-			for (int k = 0; k < HNSW_SPECTRAL_RANK; k++)
+			HnswSpectralProjectAndSubtractAvx2(q_work, hnsw_sp_cache_Ur[cslot],
+											   hnsw_sp_cache_stride[cslot],
+											   dim, rank, q_top, q_res);
+			for (int b = 0; b < nb; b++)
 			{
-				float		av = fabsf(q_top[k]);
+				float		bsum = 0.0f;
+				float		bn2 = 0.0f;
 
-				if (av > absmax_top)
-					absmax_top = av;
+				for (int j = 0; j < HNSW_SPECTRAL_BLOCK_DIMS; j++)
+				{
+					int			k = b * HNSW_SPECTRAL_BLOCK_DIMS + j;
+					float		v = q_top[k];
+
+					qp->q_top_f32[k] = v;
+					bsum += v;
+					bn2 += v * v;
+				}
+				qp->sum_q_top_blocks[b] = bsum;
+				qp->q_top_blk_norm2[b] = bn2;
+				q_top_norm2 += bn2;
 			}
-		qp->q_scale_top = (absmax_top > 1e-20f) ? (absmax_top / 127.0f) : 0.0f;
-		inv_s = (absmax_top > 1e-20f) ? (127.0f / absmax_top) : 0.0f;
-		for (int k = 0; k < HNSW_SPECTRAL_RANK; k++)
-		{
-			int32		qi = (int32) lrintf(q_top[k] * inv_s);
-
-			if (qi < -127)
-				qi = -127;
-			else if (qi > 127)
-				qi = 127;
-			qp->q_top_i8[k] = (int8) qi;
+			qp->q_top_ks2_norm2 = sq->ks2 * q_top_norm2;
+			qp->q_top_head_norm2 = qp->q_top_blk_norm2[0];
+			qp->q_top_tail_norm2 = q_top_norm2 - qp->q_top_blk_norm2[0];
 		}
-	}
-	else
-	{
-		memcpy(q_res, q_work, (Size) dim * sizeof(float));
-		qp->q_scale_top = 0.0f;
-	}
+		else
+		{
+			memcpy(q_res, q_work, (Size) dim * sizeof(float));
+			qp->q_top_ks2_norm2 = 0.0f;
+			qp->q_top_head_norm2 = 0.0f;
+			qp->q_top_tail_norm2 = 0.0f;
+		}
 	}
 
 	q_res_norm2 = HnswSpectralDotF32Avx2(q_res, q_res, dim);
@@ -2711,6 +3675,8 @@ HnswSpectralPrepareEpochAvx2(const HnswDistFilterQuery *sq,
 	if (!HnswDistFilterQuantizeI8Avx2(q_rot, padded, nchunks1 * 256,
 									  qp->q_res_i8, &qp->q_scale_res, &qp->C_q))
 		return false;
+	if (sq->is_ring)
+		HnswSpectralFinalizeRingQueryI8(dim, padded, qp);
 	if (half_chunks1 > 0)
 	{
 		int32		cq05 = 0;
@@ -2731,13 +3697,13 @@ static void
 HnswSpectralPrepareQueryAvx2(HnswDistFilterQuery *sq, const float *q_src)
 {
 	int			dim = (int) sq->dim;
+	int			top_bytes = 0;
 	int			nchunks = (dim + 127) >> 7;
 	int			padded = nchunks << 7;
 	int			nchunks1 = (nchunks + 1) >> 1;
 	int			res_bytes = nchunks1 * 32;
 	HnswSpectralRelState *rel;
 	const HnswSpectralEpochData *ep = NULL;
-	bool		has_top = false;
 	int			max_payload;
 	uint8		slot_lines;
 
@@ -2749,11 +3715,16 @@ HnswSpectralPrepareQueryAvx2(HnswDistFilterQuery *sq, const float *q_src)
 		if (idx < HNSW_SPECTRAL_MAX_EPOCHS && rel->epochs[idx].valid)
 		{
 			ep = &rel->epochs[idx];
-			has_top = ep->r_active;
+			if (ep->r_active && ep->num_pca_blocks > 0)
+			{
+				uint8		df_blks = HnswSpectralDfBlocks(ep->num_pca_blocks, ep->block0_i8, res_bytes);
+
+				top_bytes = (int) HnswSpectralTopBytes(df_blks, ep->block0_i8);
+			}
 		}
 	}
 
-	max_payload = (has_top ? HNSW_SPECTRAL_RANK : 0) + res_bytes;
+	max_payload = top_bytes + res_bytes;
 	slot_lines = (uint8) ((64 + max_payload + 63) >> 6);
 
 	memcpy(sq->q_raw, q_src, (Size) dim * sizeof(float));
@@ -2763,7 +3734,7 @@ HnswSpectralPrepareQueryAvx2(HnswDistFilterQuery *sq, const float *q_src)
 	sq->sub_dim = (uint16) padded;
 	sq->res_nchunks1 = (uint16) nchunks1;
 	sq->res_bytes = (uint16) res_bytes;
-	sq->sp_max_tiers = (uint8) Min(HNSW_SPECTRAL_MAX_TIERS_LIMIT, Max(1, hnsw_spectral_max_tiers));
+	sq->sp_max_tiers = (uint8) Min(HNSW_MORPHCACHE_MAX_TIERS_LIMIT, Max(1, hnsw_morphcache_max_tiers));
 	HnswDistFilterSetSlotGeometry(sq, slot_lines);
 
 	{
@@ -2788,15 +3759,16 @@ HnswSpectralEncodeSlotAvx2(const HnswDistFilterQuery *sq, const float *x_src,
 	float		x_res[HNSW_DIST_FILTER_MAX_DIM];
 	float		x_rot[HNSW_DIST_FILTER_MAX_DIM];
 	float		x_top[HNSW_SPECTRAL_RANK];
-	int8		x_top_i8[HNSW_SPECTRAL_RANK];
 	int			dim = (int) sq->dim;
+	uint8		df_blocks = 0;
+	bool		block0_i8 = false;
+	int			rank = 0;
 	int			nchunks = (int) sq->nchunks;
 	int			padded = nchunks << 7;
 	bool		is_secondary = (tier > 0);
 	bool		r_active = false;
 	bool		uses_mu = false;
 	float		dot_x_mu = 0.0f;
-	float		scale_top = 0.0f;
 	float		norm2_work = norm2;
 	float		norm2_res;
 	uint32		ep_id = 0;
@@ -2821,7 +3793,13 @@ HnswSpectralEncodeSlotAvx2(const HnswDistFilterQuery *sq, const float *x_src,
 		int			avail_payload = ((int) sq->slot_lines << 6) - 64;
 
 		ep_id = ep->epoch_id;
-		r_active = ep->r_active && (HNSW_SPECTRAL_RANK + (int) sq->res_bytes <= avail_payload);
+		df_blocks = ep->r_active
+			? HnswSpectralDfBlocks(ep->num_pca_blocks, ep->block0_i8, (int) sq->res_bytes)
+			: 0;
+		block0_i8 = (df_blocks > 0) ? ep->block0_i8 : false;
+		rank = (int) df_blocks * HNSW_SPECTRAL_BLOCK_DIMS;
+		r_active = (df_blocks > 0) &&
+			((int) HnswSpectralTopBytes(df_blocks, block0_i8) + (int) sq->res_bytes <= avail_payload);
 		cslot = HnswSpectralEnsureLocalCacheAvx2(sq->dbOid, sq->relNode, dim, ep);
 		if (ep->use_mu)
 		{
@@ -2848,52 +3826,24 @@ HnswSpectralEncodeSlotAvx2(const HnswDistFilterQuery *sq, const float *x_src,
 
 	if (r_active)
 	{
-		float		absmax_top = 0.0f;
-		float		inv_s;
+		float		sub_e = 0.0f;
 
-		HnswSpectralProjectAndSubtractAvx2(x_work, hnsw_sp_cache_Ur[cslot], dim,
-										   x_top, NULL, 0.0f, NULL);
-		for (int k = 0; k < HNSW_SPECTRAL_RANK; k++)
-		{
-			float		av = fabsf(x_top[k]);
-
-			if (av > absmax_top)
-				absmax_top = av;
-		}
-		scale_top = (absmax_top > 1e-20f) ? (absmax_top / 127.0f) : 0.0f;
-		inv_s = (absmax_top > 1e-20f) ? (127.0f / absmax_top) : 0.0f;
-		for (int k = 0; k < HNSW_SPECTRAL_RANK; k++)
-		{
-			int32		xi = (int32) lrintf(x_top[k] * inv_s);
-
-			if (xi < -127)
-				xi = -127;
-			else if (xi > 127)
-				xi = 127;
-			x_top_i8[k] = (int8) xi;
-		}
-		HnswSpectralSubtractI8Avx2(x_work, hnsw_sp_cache_Ur[cslot], dim,
-								   scale_top, x_top_i8, x_res);
+		HnswSpectralProjectAndSubtractAvx2(x_work, hnsw_sp_cache_Ur[cslot],
+										   hnsw_sp_cache_stride[cslot],
+										   dim, rank, x_top, x_res);
 		if (!is_secondary)
 		{
-			memcpy(slot->payload, x_top_i8, HNSW_SPECTRAL_RANK);
-			res_dst = slot->payload + HNSW_SPECTRAL_RANK;
+			uint32		top_b = HnswSpectralPackTopBlocksAvx2(x_top, df_blocks, block0_i8, slot->payload);
+
+			res_dst = slot->payload + top_b;
 		}
 		else
 			res_dst = slot->payload;
-		{
-			float		sub_e = 0.0f;
-
-			for (int k = 0; k < HNSW_SPECTRAL_RANK; k++)
-			{
-				float		deq = (float) x_top_i8[k] * scale_top;
-
-				sub_e += 2.0f * x_top[k] * deq - deq * deq;
-			}
-			norm2_res = norm2_work - sub_e;
-			if (unlikely(norm2_res <= 1e-20f))
-				norm2_res = HnswSpectralDotF32Avx2(x_res, x_res, dim);
-		}
+		for (int k = 0; k < rank; k++)
+			sub_e += x_top[k] * x_top[k];
+		norm2_res = norm2_work - sub_e;
+		if (unlikely(norm2_res <= 1e-20f))
+			norm2_res = HnswSpectralDotF32Avx2(x_res, x_res, dim);
 	}
 	else
 	{
@@ -2933,7 +3883,7 @@ HnswSpectralEncodeSlotAvx2(const HnswDistFilterQuery *sq, const float *x_src,
 		hdr->sp.basis_epoch = (uint16) ep_id;
 		hdr->sp.flags = (uint8) ((r_active ? HNSW_SPECTRAL_FLAG_R_ACTIVE : 0U) |
 								 (uses_mu ? HNSW_SPECTRAL_FLAG_USES_MU : 0U));
-		hdr->sp.mode_tag = (uint8) HNSW_DF_MODE_SPECTRAL_SPLIT;
+		hdr->sp.mode_tag = (uint8) HNSW_DF_MODE_MORPHCACHE;
 		return true;
 	}
 	else
@@ -2987,33 +3937,17 @@ HnswSpectralEncodeSlotAvx2(const HnswDistFilterQuery *sq, const float *x_src,
 		hdr->inv_norm2_x = scale_05;
 		hdr->sp.scale_res = scale_b1;
 		hdr->sp.err_coef_res = err_coef_05;
-		hdr->sp.scale_top = scale_top;
+		hdr->sp.scale_top = 0.0f;
 		hdr->sp.dot_x_mu = dot_x_mu;
 		hdr->sp.norm2_res = norm2_res;
 		hdr->sp.basis_epoch = (uint16) ep_id;
 		hdr->sp.flags = (uint8) ((r_active ? HNSW_SPECTRAL_FLAG_R_ACTIVE : 0U) |
-								 (uses_mu ? HNSW_SPECTRAL_FLAG_USES_MU : 0U));
-		hdr->sp.mode_tag = (uint8) HNSW_DF_MODE_SPECTRAL_SPLIT;
+								 (uses_mu ? HNSW_SPECTRAL_FLAG_USES_MU : 0U) |
+								 (r_active ? (((uint32) df_blocks & 7U) << 2) : 0U) |
+								 ((r_active && block0_i8) ? (1U << 5) : 0U));
+		hdr->sp.mode_tag = (uint8) HNSW_DF_MODE_MORPHCACHE;
 		return true;
 	}
-}
-
-HNSW_DIST_FILTER_TARGET_AVX2
-static inline int32
-HnswSpectralDotI8_32Avx2(const int8 *a, const int8 *b)
-{
-	__m256i		va = _mm256_loadu_si256((const __m256i *) a);
-	__m256i		vb = _mm256_loadu_si256((const __m256i *) b);
-	__m256i		sign_a = _mm256_sign_epi8(va, va); /* |a| */
-	__m256i		sign_b = _mm256_sign_epi8(vb, va); /* b * sign(a) */
-	__m256i		p16 = _mm256_maddubs_epi16(sign_a, sign_b);
-	__m256i		p32 = _mm256_madd_epi16(p16, _mm256_set1_epi16(1));
-	__m128i		s128 = _mm_add_epi32(_mm256_castsi256_si128(p32),
-									 _mm256_extracti128_si256(p32, 1));
-
-	s128 = _mm_hadd_epi32(s128, s128);
-	s128 = _mm_hadd_epi32(s128, s128);
-	return _mm_cvtsi128_si32(s128);
 }
 
 HNSW_DIST_FILTER_TARGET_AVX2
@@ -3034,20 +3968,19 @@ HnswSpectralEvalCandAvx2(HnswDistFilterQuery *sq, int32 slot_idx,
 	float		scale_05;
 	float		scale_res;
 	float		err_coef_05;
-	float		scale_top;
 	float		dot_x_mu;
 	float		norm2_res;
 	uint16		basis_epoch;
 	uint8		flags;
 	const HnswSpectralQueryEpoch *qp = NULL;
-	int32		dot_top = 0;
 	int32		dot_b1;
 	int			nchunks1;
 	int			half_chunks1;
 	int			padded = (int) sq->nchunks << 7;
 	const uint8 *res_ptr;
 	float		res_est;
-	float		top_est;
+	float		top_est = 0.0f;
+	float		sigma2_top = 0.0f;
 	float		mu_term;
 	float		mu_plus_top;
 	float		dot_est;
@@ -3064,14 +3997,13 @@ HnswSpectralEvalCandAvx2(HnswDistFilterQuery *sq, int32 slot_idx,
 	pg_read_barrier();
 	if (unlikely(hdr->dbOid != sq->dbOid || hdr->relNode != sq->relNode ||
 				 hdr->blkno != blkno || hdr->offno != offno ||
-				 hdr->dim != sq->dim || hdr->sp.mode_tag != (uint8) HNSW_DF_MODE_SPECTRAL_SPLIT))
+				 hdr->dim != sq->dim || hdr->sp.mode_tag != (uint8) HNSW_DF_MODE_MORPHCACHE))
 		return 0;
 	blk_gen = hdr->blk_gen;
 	half_norm2_x = hdr->half_norm2_x;
 	scale_05 = hdr->inv_norm2_x;
 	scale_res = hdr->sp.scale_res;
 	err_coef_05 = hdr->sp.err_coef_res;
-	scale_top = hdr->sp.scale_top;
 	dot_x_mu = hdr->sp.dot_x_mu;
 	norm2_res = hdr->sp.norm2_res;
 	basis_epoch = hdr->sp.basis_epoch;
@@ -3117,17 +4049,20 @@ HnswSpectralEvalCandAvx2(HnswDistFilterQuery *sq, int32 slot_idx,
 	bg_ptr = &hnsw_dist_filter_blk_gen[bg_idx];
 	__builtin_prefetch(bg_ptr, 0, 3);
 
-	if ((flags & HNSW_SPECTRAL_FLAG_R_ACTIVE) != 0 && qp->r_active)
+	if ((flags & HNSW_SPECTRAL_FLAG_R_ACTIVE) != 0 && qp->r_active && qp->num_pca_blocks > 0)
 	{
-		dot_top = HnswSpectralDotI8_32Avx2(qp->q_top_i8, (const int8 *) slot->payload);
-		res_ptr = slot->payload + HNSW_SPECTRAL_RANK;
+		uint8		df_blks = (uint8) ((flags >> 2) & 7U);
+		bool		df_b0_i8 = ((flags & (1U << 5)) != 0);
+		float		var_top = 0.0f;
+
+		if (unlikely(df_blks == 0 || df_blks > qp->num_pca_blocks))
+			return 0;
+		top_est = HnswSpectralEvalTopBlocksAvx2(qp, slot->payload, df_blks, df_b0_i8, &var_top);
+		sigma2_top = sq->ks2 * var_top;
+		res_ptr = slot->payload + HnswSpectralTopBytes(df_blks, df_b0_i8);
 	}
 	else
 		res_ptr = slot->payload;
-
-	top_est = ((flags & HNSW_SPECTRAL_FLAG_R_ACTIVE) != 0 && qp->r_active)
-		? (qp->q_scale_top * scale_top * (float) dot_top)
-		: 0.0f;
 	{
 		bool		x_uses_mu = ((flags & HNSW_SPECTRAL_FLAG_USES_MU) != 0);
 
@@ -3156,7 +4091,7 @@ HnswSpectralEvalCandAvx2(HnswDistFilterQuery *sq, int32 slot_idx,
 
 			if (omc05 < 0.05f)
 				omc05 = 0.05f;
-			sigma2_05 = qp->q_res_ks2_norm2 * err_coef_05 * omc05;
+			sigma2_05 = qp->q_res_ks2_norm2 * err_coef_05 * omc05 + sigma2_top;
 			if (margin_05 * margin_05 >= sigma2_05)
 			{
 				pg_read_barrier();
@@ -3204,7 +4139,7 @@ HnswSpectralEvalCandAvx2(HnswDistFilterQuery *sq, int32 slot_idx,
 	one_minus_cos2 = 1.0f - cos2;
 	if (one_minus_cos2 < 0.05f)
 		one_minus_cos2 = 0.05f;
-	sigma2 = qp->q_res_ks2_norm2 * err_coef_b1 * one_minus_cos2;
+	sigma2 = qp->q_res_ks2_norm2 * err_coef_b1 * one_minus_cos2 + sigma2_top;
 
 	if (margin <= 0.0f)
 	{
@@ -3229,6 +4164,7 @@ HnswSpectralEvalCandAvx2(HnswDistFilterQuery *sq, int32 slot_idx,
 	st->half_norm2_x = half_norm2_x;
 	st->sp_mu_plus_top = mu_plus_top;
 	st->sp_norm2_res = norm2_res;
+	st->sp_sigma2_top = sigma2_top;
 	st->needs_upgrade = ((uint32) basis_epoch < sq->sp_curr_epoch);
 	return 3;
 }
@@ -3266,7 +4202,7 @@ HnswSpectralEvalTierAvx2(HnswDistFilterQuery *sq, HnswDistFilterStage1State *st,
 				 l2_hdr->blkno != st->blkno || l2_hdr->offno != st->offno ||
 				 l2_hdr->dim != (sq->dim | HnswDistFilterTierFlag(tier)) ||
 				 l2_hdr->blk_gen != st->blk_gen ||
-				 l2_hdr->sp.mode_tag != (uint8) HNSW_DF_MODE_SPECTRAL_SPLIT ||
+				 l2_hdr->sp.mode_tag != (uint8) HNSW_DF_MODE_MORPHCACHE ||
 				 l2_hdr->sp.basis_epoch != st->sp_basis_epoch))
 		return 0;
 
@@ -3303,7 +4239,7 @@ HnswSpectralEvalTierAvx2(HnswDistFilterQuery *sq, HnswDistFilterStage1State *st,
 	one_minus_cos2 = 1.0f - cos2;
 	if (one_minus_cos2 < 0.05f)
 		one_minus_cos2 = 0.05f;
-	sigma2 = qp->q_res_ks2_norm2 * l2_err_coef * one_minus_cos2;
+	sigma2 = qp->q_res_ks2_norm2 * l2_err_coef * one_minus_cos2 + st->sp_sigma2_top;
 
 	if (margin <= 0.0f)
 		return (margin * margin >= 1.5f * sigma2) ? 2 : 3;
@@ -3360,9 +4296,9 @@ static const HnswDistFilterOps hnsw_df_ops_table[] = {
 		.eval_cand = HnswExRabitqEvalCandAvx2,
 		.eval_tier = NULL
 	},
-	[HNSW_DF_MODE_SPECTRAL_SPLIT] = {
-		.mode = HNSW_DF_MODE_SPECTRAL_SPLIT,
-		.name = "spectral_split",
+	[HNSW_DF_MODE_MORPHCACHE] = {
+		.mode = HNSW_DF_MODE_MORPHCACHE,
+		.name = "morphcache",
 		.prepare_query = HnswSpectralPrepareQueryAvx2,
 		.encode_slot = HnswSpectralEncodeSlotAvx2,
 		.prefetch_payload = HnswDistFilterPrefetchSingleTier,
@@ -3421,4 +4357,1161 @@ HnswDistFilterInsertPinned(const HnswDistFilterQuery *sq,
 	if (likely(hnsw_dist_filter_cpu_ok))
 		HnswDistFilterInsertAvx2(sq, blkno, offno, NULL, 0, false, tier, x_vec);
 #endif
+}
+
+/* ============================================================================
+ * Shared MorphCache Helpers for Unified MorphCache
+ * ============================================================================ */
+
+#ifdef HNSW_DIST_FILTER_CAN_AVX2
+static pg_noinline HNSW_DIST_FILTER_TARGET_AVX2 void
+HnswSpectralPrepareQueryForRingAvx2(HnswDistFilterQuery *sq,
+									Oid dbOid, RelFileNumber relNode,
+									bool is_l2, bool is_halfvec,
+									const Vector *queryVec)
+{
+	int			dim;
+	float		q_in[HNSW_DIST_FILTER_MAX_DIM];
+	const float *q_src;
+	__m256		vnorm = _mm256_setzero_ps();
+	float		norm2 = 0.0f;
+	float		tmpf[8];
+	int			i;
+
+	sq->active = false;
+	if (!hnsw_dist_filter_cpu_ok || queryVec == NULL)
+		return;
+
+	dim = queryVec->dim;
+	if (dim < HNSW_DIST_FILTER_MIN_DIM || dim > HNSW_DIST_FILTER_MAX_DIM)
+		return;
+
+	if (unlikely(is_halfvec))
+	{
+		const half *hx = ((const HalfVector *) queryVec)->x;
+
+		for (i = 0; i + 8 <= dim; i += 8)
+		{
+			__m256		v = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (hx + i)));
+
+			_mm256_storeu_ps(q_in + i, v);
+			vnorm = _mm256_fmadd_ps(v, v, vnorm);
+		}
+		_mm256_storeu_ps(tmpf, vnorm);
+		for (int k = 0; k < 8; k++)
+			norm2 += tmpf[k];
+		for (; i < dim; i++)
+		{
+			float		v = HalfToFloat4(hx[i]);
+
+			q_in[i] = v;
+			norm2 += v * v;
+		}
+		q_src = q_in;
+	}
+	else
+	{
+		for (i = 0; i + 8 <= dim; i += 8)
+		{
+			__m256		v = _mm256_loadu_ps(queryVec->x + i);
+
+			vnorm = _mm256_fmadd_ps(v, v, vnorm);
+		}
+		_mm256_storeu_ps(tmpf, vnorm);
+		for (int k = 0; k < 8; k++)
+			norm2 += tmpf[k];
+		for (; i < dim; i++)
+		{
+			float		v = queryVec->x[i];
+
+			norm2 += v * v;
+		}
+		q_src = queryVec->x;
+	}
+	if (unlikely(norm2 <= 1e-20f))
+		return;
+
+	sq->dim = (uint16) dim;
+	sq->is_ring = true;
+	sq->filter_mode = HNSW_DF_MODE_MORPHCACHE;
+	sq->ops = HnswDistFilterOpsGet(HNSW_DF_MODE_MORPHCACHE);
+	sq->dbOid = dbOid;
+	sq->relNode = relNode;
+	sq->rel_hash = HnswDistFilterRelHash(dbOid, relNode);
+	sq->is_l2 = is_l2;
+	sq->is_halfvec = is_halfvec;
+	sq->norm2_q = norm2;
+	sq->inv_norm2_q = 1.0f / norm2;
+	sq->ks = HNSW_DIST_FILTER_SIGMA_K;
+	sq->ks2 = HNSW_DIST_FILTER_SIGMA_K * HNSW_DIST_FILTER_SIGMA_K;
+	sq->ks2_norm2_q = sq->ks2 * norm2;
+	sq->sp_curr_epoch = 0;
+	for (int e = 0; e < HNSW_SPECTRAL_MAX_EPOCHS; e++)
+		sq->sp_epochs[e].valid = false;
+
+	HnswSpectralPrepareQueryAvx2(sq, q_src);
+}
+
+static pg_noinline HNSW_DIST_FILTER_TARGET_AVX2 bool
+HnswSpectralEncodeMorphCacheL1L2Avx2(const HnswDistFilterQuery *sq,
+							   const void *x_vec_raw,
+							   void *opt_entry, uint64 opt_ver, bool opt_validate,
+							   BlockNumber blkno, uint64 expected_blk_gen,
+							   uint8 target_tier, bool observe_reservoir,
+							   float *half_norm2_out,
+							   float *scale_res_out,
+							   float *dot_x_mu_out,
+							   float *norm2_res_out,
+							   uint16 *basis_epoch_out,
+							   uint8 *sp_flags_out,
+							   uint8 *num_pca_blocks_out,
+							   bool *block0_i8_out,
+							   uint8 *l1_out, int *l1_bytes_out,
+							   HnswMorphCacheL2Hdr *l2_hdr_out,
+							   uint8 *l2_plane_out, int *l2_bytes_out)
+{
+	int			dim = (int) sq->dim;
+	int			nchunks = (int) sq->nchunks;
+	int			padded = nchunks << 7;
+	uint8		clamped_tier = HnswMorphCacheClampTier(dim, target_tier);
+	int			res_bytes = (int) HnswMorphCacheTierResBytes(dim, clamped_tier);
+	bool		want_l2 = (clamped_tier == HNSW_MORPHCACHE_TIER_L2);
+	float		x_copy[HNSW_DIST_FILTER_MAX_DIM];
+	float		x_work[HNSW_DIST_FILTER_MAX_DIM];
+	float		x_res[HNSW_DIST_FILTER_MAX_DIM];
+	float		x_rot[HNSW_DIST_FILTER_MAX_DIM];
+	float		x_top[HNSW_SPECTRAL_RANK];
+	__m256		vnorm = _mm256_setzero_ps();
+	float		tmpf[8];
+	float		norm2 = 0.0f;
+	int			i;
+	HnswSpectralRelState *rel;
+	const HnswSpectralEpochData *ep = NULL;
+	bool		r_active = false;
+	uint8		num_pca_blocks = 0;
+	bool		block0_i8 = false;
+	bool		uses_mu = false;
+	float		dot_x_mu = 0.0f;
+	float		norm2_work;
+	float		norm2_res;
+	uint32		ep_id = 0;
+	uint32		cslot = 0;
+	uint8	   *res_dst;
+	float		raw_ip1 = 0.0f;
+	int			m_bits = res_bytes << 3;
+	float		c_sub;
+
+	*l1_bytes_out = 0;
+	*l2_bytes_out = 0;
+	*num_pca_blocks_out = 0;
+	*block0_i8_out = false;
+
+	if (unlikely(sq->is_halfvec))
+	{
+		const half *xh = (const half *) x_vec_raw;
+
+		for (i = 0; i + 8 <= dim; i += 8)
+		{
+			__m256		v = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (xh + i)));
+
+			_mm256_storeu_ps(x_copy + i, v);
+			vnorm = _mm256_fmadd_ps(v, v, vnorm);
+		}
+		_mm256_storeu_ps(tmpf, vnorm);
+		for (int k = 0; k < 8; k++)
+			norm2 += tmpf[k];
+		for (; i < dim; i++)
+		{
+			float		v = HalfToFloat4(xh[i]);
+
+			x_copy[i] = v;
+			norm2 += v * v;
+		}
+	}
+	else
+	{
+		const float *xf = (const float *) x_vec_raw;
+
+		for (i = 0; i + 8 <= dim; i += 8)
+		{
+			__m256		v = _mm256_loadu_ps(xf + i);
+
+			_mm256_storeu_ps(x_copy + i, v);
+			vnorm = _mm256_fmadd_ps(v, v, vnorm);
+		}
+		_mm256_storeu_ps(tmpf, vnorm);
+		for (int k = 0; k < 8; k++)
+			norm2 += tmpf[k];
+		for (; i < dim; i++)
+		{
+			float		v = xf[i];
+
+			x_copy[i] = v;
+			norm2 += v * v;
+		}
+	}
+
+	if (unlikely((opt_validate && !calico_optimistic_validate(opt_entry, opt_ver)) ||
+				 HnswDistFilterReadBlkGen(sq->rel_hash, blkno) != expected_blk_gen))
+		return false;
+	if (unlikely(norm2 <= 1e-20f))
+		return false;
+
+	if (observe_reservoir)
+		HnswSpectralObserveVectorAvx2(sq->dbOid, sq->relNode, sq->dim, x_copy);
+
+	norm2_work = norm2;
+	rel = HnswSpectralGetRelState(sq->dbOid, sq->relNode, sq->dim, false);
+	if (rel != NULL && rel->curr_epoch > 0)
+	{
+		uint32		idx = rel->active_epoch_idx;
+
+		if (idx < HNSW_SPECTRAL_MAX_EPOCHS && rel->epochs[idx].valid)
+			ep = &rel->epochs[idx];
+	}
+
+	if (ep != NULL && ep->valid)
+	{
+		ep_id = ep->epoch_id;
+		num_pca_blocks = ep->r_active ? ep->num_pca_blocks : 0;
+		block0_i8 = (num_pca_blocks > 0) ? ep->block0_i8 : false;
+		r_active = (num_pca_blocks > 0);
+		cslot = HnswSpectralEnsureLocalCacheAvx2(sq->dbOid, sq->relNode, dim, ep);
+		if (ep->use_mu)
+		{
+			float		norm2_centered;
+
+			dot_x_mu = HnswSpectralDotF32Avx2(x_copy, hnsw_sp_cache_mu[cslot], dim);
+			norm2_centered = norm2 - 2.0f * dot_x_mu + ep->norm2_mu;
+			uses_mu = (norm2_centered <= norm2 && norm2_centered > 1e-20f);
+			if (uses_mu)
+			{
+				norm2_work = norm2_centered;
+				HnswSpectralSubVecAvx2(x_copy, hnsw_sp_cache_mu[cslot], x_work, dim);
+			}
+			else
+				memcpy(x_work, x_copy, (Size) dim * sizeof(float));
+		}
+		else
+			memcpy(x_work, x_copy, (Size) dim * sizeof(float));
+	}
+	else
+	{
+		memcpy(x_work, x_copy, (Size) dim * sizeof(float));
+	}
+
+	if (r_active)
+	{
+		int			rank = (int) num_pca_blocks * HNSW_SPECTRAL_BLOCK_DIMS;
+		uint32		blk_off;
+		float		sub_e = 0.0f;
+
+		/*
+		 * Single fused L1D-resident pass: project x_work onto U_r and subtract
+		 * exact unquantized x_top from x_work (strictly matching MorphCache
+		 * spectral.rs, halving U_r bandwidth and avoiding L1D set conflicts).
+		 */
+		HnswSpectralProjectAndSubtractAvx2(x_work, hnsw_sp_cache_Ur[cslot],
+										   hnsw_sp_cache_stride[cslot],
+										   dim, rank, x_top, x_res);
+		blk_off = HnswSpectralPackTopBlocksAvx2(x_top, num_pca_blocks, block0_i8, l1_out);
+		res_dst = l1_out + blk_off;
+		*l1_bytes_out = (int) blk_off + res_bytes;
+
+		for (int k = 0; k < rank; k++)
+			sub_e += x_top[k] * x_top[k];
+		norm2_res = norm2_work - sub_e;
+		if (unlikely(norm2_res <= 1e-12f))
+		{
+			norm2_res = HnswSpectralDotF32Avx2(x_res, x_res, dim);
+			if (norm2_res < 0.0f)
+				norm2_res = 0.0f;
+		}
+	}
+	else
+	{
+		memcpy(x_res, x_work, (Size) dim * sizeof(float));
+		res_dst = l1_out;
+		*l1_bytes_out = res_bytes;
+		norm2_res = norm2_work;
+	}
+
+	if (unlikely(norm2_res <= 1e-12f))
+	{
+		/* Pure-subspace vector (zero residual): store scale_res = 0 cleanly */
+		memset(res_dst, 0, (Size) res_bytes);
+		*half_norm2_out = 0.5f * norm2;
+		*scale_res_out = 0.0f;
+		*dot_x_mu_out = dot_x_mu;
+		*norm2_res_out = 0.0f;
+		*basis_epoch_out = (uint16) ep_id;
+		*sp_flags_out = (uint8) ((r_active ? HNSW_SPECTRAL_FLAG_R_ACTIVE : 0U) |
+								 (uses_mu ? HNSW_SPECTRAL_FLAG_USES_MU : 0U));
+		*num_pca_blocks_out = num_pca_blocks;
+		*block0_i8_out = block0_i8;
+		return true;
+	}
+
+	HnswDistFilterRotateVecAvx2(dim, x_res, x_rot, nchunks);
+	HnswSpectralPack1BitBytesAvx2(x_rot, padded, res_bytes, res_dst, &raw_ip1);
+	if (unlikely(raw_ip1 <= 1e-12f))
+		return false;
+	c_sub = raw_ip1 / sqrtf(norm2_res * (float) m_bits);
+	if (unlikely(c_sub <= 1e-6f || c_sub >= 0.999999f))
+		return false;
+
+	*half_norm2_out = 0.5f * norm2;
+	*scale_res_out = norm2_res / raw_ip1;
+	*dot_x_mu_out = dot_x_mu;
+	*norm2_res_out = norm2_res;
+	*basis_epoch_out = (uint16) ep_id;
+	*sp_flags_out = (uint8) ((r_active ? HNSW_SPECTRAL_FLAG_R_ACTIVE : 0U) |
+							 (uses_mu ? HNSW_SPECTRAL_FLAG_USES_MU : 0U));
+	*num_pca_blocks_out = num_pca_blocks;
+	*block0_i8_out = block0_i8;
+
+	if (want_l2 && l2_hdr_out != NULL && l2_plane_out != NULL)
+	{
+		float		sigma = sqrtf(norm2_res / (float) padded);
+		float		raw_ip2 = 0.0f;
+		float		norm2_sub2 = 0.0f;
+
+		/* Exact Gaussian Lloyd-Max 2-bit threshold: 4 * delta = 0.9816 * sigma */
+		HnswSpectralPackMorphCacheL2BytesAvx2(x_rot, padded, res_bytes,
+										sigma * 0.2454f,
+										l2_plane_out, &raw_ip2, &norm2_sub2);
+		if (likely(raw_ip2 > 1e-12f && norm2_sub2 > 1.0f))
+		{
+			float		c2 = raw_ip2 / sqrtf(norm2_res * norm2_sub2);
+
+			if (likely(c2 > 1e-6f && c2 < 0.999999f))
+			{
+				float		eff_c2 = c2 * c2;
+
+				l2_hdr_out->scale_l2 = norm2_res / raw_ip2;
+				l2_hdr_out->err_coef_l2 = norm2_res * (1.0f - eff_c2) / (eff_c2 * (float) (padded - 1));
+				*l2_bytes_out = res_bytes;
+			}
+		}
+	}
+
+	return true;
+}
+
+static pg_noinline HNSW_DIST_FILTER_TARGET_AVX2 bool
+HnswSpectralEvalMorphCacheL1Avx2(HnswDistFilterQuery *sq,
+						   uint16 basis_epoch, uint8 sp_flags,
+						   uint8 tier,
+						   uint8 num_pca_blocks, bool block0_i8,
+						   float half_norm2_x,
+						   float scale_res,
+						   float dot_x_mu, float norm2_res,
+						   const uint8 *l1_payload,
+						   HnswMorphCacheL1State *st_out,
+						   float *dist_hat_out, float *sigma_out)
+{
+	uint32		qslot = (uint32) basis_epoch % HNSW_SPECTRAL_MAX_EPOCHS;
+	HnswSpectralQueryEpoch *qcand = &sq->sp_epochs[qslot];
+	const HnswSpectralQueryEpoch *qp;
+	const uint8 *res_ptr;
+	float		top_est = 0.0f;
+	float		var_dot_top = 0.0f;
+	float		mu_term;
+	float		mu_plus_top;
+	int			padded = (int) sq->nchunks << 7;
+	uint8		clamped_tier = HnswMorphCacheClampTier((int) sq->dim, tier);
+	int			res_bytes = (int) HnswMorphCacheTierResBytes((int) sq->dim, clamped_tier);
+	int			m_bits = res_bytes << 3;
+	int32		dot_b1;
+	float		res_est;
+	float		dot_est;
+	float		err_coef_b1;
+	float		cos2;
+	float		one_minus_cos2;
+	float		var_dot;
+	float		sigma_dot;
+	float		d_hat;
+	float		sigma_d;
+
+	if (likely(qcand->valid && qcand->epoch == (uint32) basis_epoch))
+	{
+		qp = qcand;
+	}
+	else
+	{
+		const HnswSpectralEpochData *ep = NULL;
+
+		if (basis_epoch > 0)
+		{
+			HnswSpectralRelState *rel = HnswSpectralGetRelState(sq->dbOid, sq->relNode, sq->dim, false);
+
+			if (rel != NULL)
+			{
+				for (int i = 0; i < HNSW_SPECTRAL_MAX_EPOCHS; i++)
+				{
+					if (rel->epochs[i].valid && rel->epochs[i].epoch_id == (uint32) basis_epoch)
+					{
+						ep = &rel->epochs[i];
+						break;
+					}
+				}
+			}
+			if (ep == NULL)
+			{
+				/*
+				 * Pure rotated-residual records (no U_r and no mu) are completely
+				 * independent of any retired basis epoch and can always evaluate
+				 * against epoch-0 without forcing a disk miss.
+				 */
+				if ((sp_flags & (HNSW_SPECTRAL_FLAG_R_ACTIVE | HNSW_SPECTRAL_FLAG_USES_MU)) == 0 &&
+					num_pca_blocks == 0)
+				{
+					qcand = &sq->sp_epochs[0];
+					if (qcand->valid && qcand->epoch == 0U)
+					{
+						qp = qcand;
+						goto have_qp;
+					}
+				}
+				else
+					return false;
+			}
+		}
+		if (!HnswSpectralPrepareEpochAvx2(sq, ep, qcand))
+			return false;
+		qp = qcand;
+	}
+
+have_qp:
+	if (num_pca_blocks > 0)
+	{
+		if (unlikely(!qp->r_active || qp->num_pca_blocks != num_pca_blocks ||
+					 qp->block0_i8 != block0_i8))
+			return false;
+		top_est = HnswSpectralEvalTopBlocksAvx2(qp, l1_payload, num_pca_blocks, block0_i8,
+												&var_dot_top);
+		res_ptr = l1_payload + HnswSpectralTopBytes(num_pca_blocks, block0_i8);
+	}
+	else
+		res_ptr = l1_payload;
+
+	{
+		bool		x_uses_mu = ((sp_flags & HNSW_SPECTRAL_FLAG_USES_MU) != 0);
+
+		mu_term = (qp->q_uses_mu ? dot_x_mu : 0.0f) +
+			(x_uses_mu ? qp->q_dot_mu : 0.0f) -
+			((qp->q_uses_mu && x_uses_mu) ? qp->norm2_mu : 0.0f);
+	}
+	mu_plus_top = mu_term + top_est;
+
+	if (unlikely(scale_res == 0.0f))
+	{
+		dot_b1 = 0;
+		res_est = 0.0f;
+		dot_est = mu_plus_top;
+		var_dot = var_dot_top;
+	}
+	else
+	{
+		dot_b1 = hnsw_dist_filter_cpu_vnni
+			? HnswDistFilterDot1BitBytesVnni(qp->q_res_i8, res_ptr, res_bytes)
+			: HnswDistFilterDot1BitBytesAvx2(qp->q_res_i8, res_ptr, res_bytes);
+
+		res_est = qp->q_scale_res * (float) ((dot_b1 << 1) - qp->C_q_tier[clamped_tier]) * scale_res;
+		dot_est = mu_plus_top + res_est;
+		err_coef_b1 = ((float) m_bits * scale_res * scale_res - norm2_res) / (float) (padded - 1);
+		if (err_coef_b1 < 0.0f)
+			err_coef_b1 = 0.0f;
+
+		cos2 = (res_est * res_est) / (qp->q_res_norm2 * norm2_res + 1e-20f);
+		one_minus_cos2 = 1.0f - cos2;
+		if (one_minus_cos2 < 0.05f)
+			one_minus_cos2 = 0.05f;
+		var_dot = qp->q_res_norm2 * err_coef_b1 * one_minus_cos2 + var_dot_top;
+	}
+	sigma_dot = (var_dot > 0.0f) ? sqrtf(var_dot) : 0.0f;
+
+	if (sq->is_l2)
+	{
+		d_hat = sq->norm2_q + 2.0f * half_norm2_x - 2.0f * dot_est;
+		if (d_hat < 0.0f)
+			d_hat = 0.0f;
+		sigma_d = 2.0f * sigma_dot;
+	}
+	else
+	{
+		d_hat = -dot_est;
+		sigma_d = sigma_dot;
+	}
+
+	if (st_out != NULL)
+	{
+		st_out->qp = qp;
+		st_out->mu_plus_top = mu_plus_top;
+		st_out->var_dot_top = var_dot_top;
+		st_out->half_norm2_x = half_norm2_x;
+		st_out->norm2_res = norm2_res;
+		st_out->dot_b1 = dot_b1;
+	}
+
+	*dist_hat_out = d_hat;
+	*sigma_out = sigma_d;
+	return true;
+}
+
+static pg_noinline HNSW_DIST_FILTER_TARGET_AVX2 void
+HnswSpectralEvalMorphCacheL2Avx2(const HnswDistFilterQuery *sq,
+						   const HnswMorphCacheL1State *st,
+						   const HnswMorphCacheL2Hdr *l2_hdr,
+						   const uint8 *l2_plane,
+						   float *dist_hat_out, float *sigma_out)
+{
+	const HnswSpectralQueryEpoch *qp = st->qp;
+	int			l1_bytes = (int) HnswMorphCacheTierResBytes((int) sq->dim, HNSW_MORPHCACHE_TIER_L1);
+	int32		dot_b2 = hnsw_dist_filter_cpu_vnni
+		? HnswDistFilterDot1BitBytesVnni(qp->q_res_i8, l2_plane, l1_bytes)
+		: HnswDistFilterDot1BitBytesAvx2(qp->q_res_i8, l2_plane, l1_bytes);
+	int32		dot_2b = (st->dot_b1 << 1) + dot_b2;
+	float		res_est_2 = qp->q_scale_res * ((float) dot_2b - 1.5f * (float) qp->C_q) * l2_hdr->scale_l2;
+	float		dot_est = st->mu_plus_top + res_est_2;
+	float		cos2 = (res_est_2 * res_est_2) / (qp->q_res_norm2 * st->norm2_res + 1e-20f);
+	float		one_minus_cos2 = 1.0f - cos2;
+	float		var_dot;
+	float		sigma_dot;
+	float		d_hat;
+	float		sigma_d;
+
+	if (one_minus_cos2 < 0.05f)
+		one_minus_cos2 = 0.05f;
+	var_dot = qp->q_res_norm2 * l2_hdr->err_coef_l2 * one_minus_cos2 + st->var_dot_top;
+	sigma_dot = (var_dot > 0.0f) ? sqrtf(var_dot) : 0.0f;
+
+	if (sq->is_l2)
+	{
+		d_hat = sq->norm2_q + 2.0f * st->half_norm2_x - 2.0f * dot_est;
+		if (d_hat < 0.0f)
+			d_hat = 0.0f;
+		sigma_d = 2.0f * sigma_dot;
+	}
+	else
+	{
+		d_hat = -dot_est;
+		sigma_d = sigma_dot;
+	}
+
+	*dist_hat_out = d_hat;
+	*sigma_out = sigma_d;
+}
+#endif
+
+void
+HnswSpectralPrepareQueryForRing(HnswDistFilterQuery *sq,
+								Oid dbOid, RelFileNumber relNode,
+								bool is_l2, bool is_halfvec,
+								const Vector *queryVec)
+{
+#ifdef HNSW_DIST_FILTER_CAN_AVX2
+	if (likely(hnsw_dist_filter_cpu_ok))
+	{
+		HnswSpectralPrepareQueryForRingAvx2(sq, dbOid, relNode, is_l2, is_halfvec, queryVec);
+		return;
+	}
+#endif
+	sq->active = false;
+}
+
+bool
+HnswSpectralEncodeMorphCacheL1L2(const HnswDistFilterQuery *sq,
+						   const void *x_vec_raw,
+						   void *opt_entry, uint64 opt_ver, bool opt_validate,
+						   BlockNumber blkno, uint64 expected_blk_gen,
+						   uint8 target_tier, bool observe_reservoir,
+						   float *half_norm2_out,
+						   float *scale_res_out,
+						   float *dot_x_mu_out,
+						   float *norm2_res_out,
+						   uint16 *basis_epoch_out,
+						   uint8 *sp_flags_out,
+						   uint8 *num_pca_blocks_out,
+						   bool *block0_i8_out,
+						   uint8 *l1_out, int *l1_bytes_out,
+						   HnswMorphCacheL2Hdr *l2_hdr_out,
+						   uint8 *l2_plane_out, int *l2_bytes_out)
+{
+#ifdef HNSW_DIST_FILTER_CAN_AVX2
+	if (likely(hnsw_dist_filter_cpu_ok))
+		return HnswSpectralEncodeMorphCacheL1L2Avx2(sq, x_vec_raw,
+											  opt_entry, opt_ver, opt_validate,
+											  blkno, expected_blk_gen,
+											  target_tier, observe_reservoir,
+											  half_norm2_out, scale_res_out,
+											  dot_x_mu_out, norm2_res_out,
+											  basis_epoch_out, sp_flags_out,
+											  num_pca_blocks_out, block0_i8_out,
+											  l1_out, l1_bytes_out,
+											  l2_hdr_out, l2_plane_out, l2_bytes_out);
+#endif
+	return false;
+}
+
+bool
+HnswSpectralResolveEpoch8(Oid dbOid, RelFileNumber relNode,
+						  uint16 dim, uint32 curr_epoch,
+						  uint8 ep8, uint16 *epoch_out)
+{
+	HnswSpectralRelState *rel;
+
+	if (ep8 == 0)
+	{
+		*epoch_out = 0;
+		return true;
+	}
+	if (curr_epoch > 0 && ep8 == (uint8) (((curr_epoch - 1U) % 255U) + 1U))
+	{
+		*epoch_out = (uint16) curr_epoch;
+		return true;
+	}
+	rel = HnswSpectralGetRelState(dbOid, relNode, dim, false);
+	if (rel != NULL)
+	{
+		for (int i = 0; i < HNSW_SPECTRAL_MAX_EPOCHS; i++)
+		{
+			if (rel->epochs[i].valid)
+			{
+				uint32		eid = rel->epochs[i].epoch_id;
+
+				if (eid > 0 && ep8 == (uint8) (((eid - 1U) % 255U) + 1U))
+				{
+					*epoch_out = (uint16) eid;
+					return true;
+				}
+			}
+		}
+	}
+	return false;
+}
+
+bool
+HnswSpectralEvalMorphCacheL1(HnswDistFilterQuery *sq,
+					   uint16 basis_epoch, uint8 sp_flags,
+					   uint8 tier,
+					   uint8 num_pca_blocks, bool block0_i8,
+					   float half_norm2_x,
+					   float scale_res,
+					   float dot_x_mu, float norm2_res,
+					   const uint8 *l1_payload,
+					   HnswMorphCacheL1State *st_out,
+					   float *dist_hat_out, float *sigma_out)
+{
+#ifdef HNSW_DIST_FILTER_CAN_AVX2
+	if (likely(hnsw_dist_filter_cpu_ok))
+		return HnswSpectralEvalMorphCacheL1Avx2(sq, basis_epoch, sp_flags,
+										  tier, num_pca_blocks, block0_i8,
+										  half_norm2_x, scale_res,
+										  dot_x_mu, norm2_res,
+										  l1_payload, st_out,
+										  dist_hat_out, sigma_out);
+#endif
+	return false;
+}
+
+void
+HnswSpectralEvalMorphCacheL2(const HnswDistFilterQuery *sq,
+					   const HnswMorphCacheL1State *st,
+					   const HnswMorphCacheL2Hdr *l2_hdr,
+					   const uint8 *l2_plane,
+					   float *dist_hat_out, float *sigma_out)
+{
+#ifdef HNSW_DIST_FILTER_CAN_AVX2
+	if (likely(hnsw_dist_filter_cpu_ok))
+		HnswSpectralEvalMorphCacheL2Avx2(sq, st, l2_hdr, l2_plane, dist_hat_out, sigma_out);
+#endif
+}
+
+#ifdef HNSW_DIST_FILTER_CAN_AVX2
+static pg_noinline HNSW_DIST_FILTER_TARGET_AVX2 const HnswSpectralQueryEpoch *
+HnswMorphCacheResolveSlowQueryEpochAvx2(HnswDistFilterQuery *sq, uint8 ep8, uint8 sp_flags,
+								  uint16 *basis_epoch_out)
+{
+	uint16		basis_epoch = 0;
+	uint32		qslot;
+	HnswSpectralQueryEpoch *qcand;
+	const HnswSpectralEpochData *ep = NULL;
+
+	if (!HnswSpectralResolveEpoch8(sq->dbOid, sq->relNode, sq->dim,
+								   sq->sp_curr_epoch, ep8, &basis_epoch))
+	{
+		if ((sp_flags & (HNSW_SPECTRAL_FLAG_R_ACTIVE | HNSW_SPECTRAL_FLAG_USES_MU)) == 0)
+			basis_epoch = 0;
+		else
+			return NULL;
+	}
+
+	*basis_epoch_out = basis_epoch;
+	qslot = (uint32) basis_epoch % HNSW_SPECTRAL_MAX_EPOCHS;
+	qcand = &sq->sp_epochs[qslot];
+	if (likely(qcand->valid && qcand->epoch == (uint32) basis_epoch))
+		return qcand;
+
+	if (basis_epoch > 0)
+	{
+		HnswSpectralRelState *rel = HnswSpectralGetRelState(sq->dbOid, sq->relNode, sq->dim, false);
+
+		if (rel != NULL)
+		{
+			for (int i = 0; i < HNSW_SPECTRAL_MAX_EPOCHS; i++)
+			{
+				if (rel->epochs[i].valid && rel->epochs[i].epoch_id == (uint32) basis_epoch)
+				{
+					ep = &rel->epochs[i];
+					break;
+				}
+			}
+		}
+		if (ep == NULL)
+		{
+			if ((sp_flags & (HNSW_SPECTRAL_FLAG_R_ACTIVE | HNSW_SPECTRAL_FLAG_USES_MU)) == 0)
+			{
+				qcand = &sq->sp_epochs[0];
+				if (qcand->valid && qcand->epoch == 0U)
+					return qcand;
+			}
+			else
+				return NULL;
+		}
+	}
+	if (!HnswSpectralPrepareEpochAvx2(sq, ep, qcand))
+		return NULL;
+	return qcand;
+}
+
+/*
+ * Batched, zero-memcpy, progressive-0.5-bit early-exit MorphCache hit scorer.
+ * Reads directly from ring_base + phys (protected by the 64KB quarantine guard
+ * band, 4KB zero tail guard, and post-read tail_off barrier) and prunes >80%
+ * of non-improving neighbors without second-half dot products, L2 reads, or sqrtf().
+ */
+#define HNSW_MORPHCACHE_DEFINE_EVAL_HIT_BATCH(FN_NAME, ATTR, DOT_PLANE_FN, DOT_BYTES_FN) \
+static pg_noinline ATTR void \
+FN_NAME(HnswDistFilterQuery *sq, \
+		const BlockNumber *blknos, \
+		const OffsetNumber *offnos, \
+		const HnswMorphCacheDirHit *dir_hits, \
+		const uint8 *hit_idxs, \
+		int n_hits, \
+		float cutoff_dist, \
+		bool have_cutoff, \
+		bool mark_hits, \
+		HnswMorphCacheBatchAccept *acc_out, \
+		int *n_acc_out, \
+		uint8 *late_idxs_out, \
+		int *n_late_out, \
+		uint32 *code_hits_out, \
+		uint32 *l2_evals_out, \
+		uint32 *subbit_evals_out) \
+{ \
+	HnswMorphCacheCtrl *ctrl = hnsw_morphcache_ctrl; \
+	const uint8 *ring_base = HnswMorphCacheGetRingBase(); \
+	const uint64 ring_cap = ctrl->ring_cap; \
+	const uint16 dim = sq->dim; \
+	const int	padded = (int) sq->nchunks << 7; \
+	const float inv_padded_m1 = 1.0f / (float) (padded - 1); \
+	const int	l1_bytes = (int) HnswMorphCacheTierResBytes((int) dim, HNSW_MORPHCACHE_TIER_L1); \
+	const bool	is_l2 = sq->is_l2; \
+	const float half_q_minus_cutoff = 0.5f * (sq->norm2_q - cutoff_dist); \
+	const uint8 curr_ep8 = HnswMorphCachePackEpoch8(sq->sp_curr_epoch); \
+	const HnswSpectralQueryEpoch *curr_qp = &sq->sp_epochs[sq->sp_curr_epoch % HNSW_SPECTRAL_MAX_EPOCHS]; \
+	const bool	curr_qp_ok = (curr_qp->valid && curr_qp->epoch == sq->sp_curr_epoch); \
+	uint64		tail_before; \
+	int			n_acc = 0; \
+	int			n_late = 0; \
+	uint32		code_hits = 0; \
+	uint32		l2_evals = 0; \
+	uint32		subbit_evals = 0; \
+	pg_read_barrier(); \
+	tail_before = pg_atomic_read_u64(&ctrl->tail_off); \
+	for (int k = 0; k < n_hits; k++) \
+	{ \
+		uint8		j = hit_idxs[k]; \
+		BlockNumber blkno = blknos[j]; \
+		OffsetNumber offno = offnos[j]; \
+		uint64		meta = dir_hits[j].meta; \
+		uint64		ring_off = HnswMorphCacheMetaOff(meta); \
+		uint32		rec_bytes = HnswMorphCacheMetaRecBytes(meta); \
+		uint64		phys; \
+		const uint8 *rec_ptr; \
+		HnswMorphCacheRecHdr hdr; \
+		uint32		fw; \
+		uint8		sp_flags; \
+		uint8		rec_tier; \
+		uint8		rec_pca_blocks; \
+		bool		rec_block0_i8; \
+		uint8		ep8; \
+		uint16		basis_epoch; \
+		uint64		cur_gen; \
+		const HnswSpectralQueryEpoch *qp; \
+		uint32		l1_sec_bytes; \
+		uint32		extra_off; \
+		float		half_norm2_x; \
+		float		dot_x_mu; \
+		float		norm2_res; \
+		float		scale_res; \
+		const uint8 *l1_ptr; \
+		const uint8 *res_ptr; \
+		float		top_est = 0.0f; \
+		float		var_dot_top = 0.0f; \
+		float		mu_term; \
+		float		mu_plus_top; \
+		float		target_dot; \
+		uint8		clamped_tier; \
+		int			res_bytes; \
+		int			m_bits; \
+		int32		dot_b1; \
+		float		res_est; \
+		float		dot_est; \
+		float		var_dot = 0.0f; \
+		bool		used_l2 = false; \
+		if (k + 2 < n_hits) \
+		{ \
+			uint8		j_pf = hit_idxs[k + 2]; \
+			__builtin_prefetch(&hnsw_dist_filter_blk_gen[HnswDistFilterBlkGenIdx(sq->rel_hash, blknos[j_pf])], 0, 3); \
+		} \
+		if (unlikely(ring_off < tail_before || \
+					 rec_bytes < sizeof(HnswMorphCacheRecHdr) || \
+					 rec_bytes > HNSW_MORPHCACHE_MAX_REC_BYTES)) \
+		{ \
+			late_idxs_out[n_late++] = j; \
+			continue; \
+		} \
+		phys = HnswMorphCachePhysOff(ring_off, ring_cap); \
+		if (unlikely(phys + rec_bytes > ring_cap)) \
+		{ \
+			late_idxs_out[n_late++] = j; \
+			continue; \
+		} \
+		rec_ptr = ring_base + phys; \
+		memcpy(&hdr, rec_ptr, sizeof(HnswMorphCacheRecHdr)); \
+		fw = hdr.frame_word; \
+		if (unlikely(!HnswMorphCacheFrameIsRec(fw) || \
+					 HnswMorphCacheFrameRecBytes(fw) != rec_bytes || \
+					 HnswMorphCacheFrameIsL2(fw) != is_l2 || \
+					 hdr.dbOid != sq->dbOid || \
+					 hdr.relNode != sq->relNode || \
+					 hdr.blkno != blkno || \
+					 hdr.offno != offno || \
+					 hdr.dim != dim)) \
+		{ \
+			late_idxs_out[n_late++] = j; \
+			continue; \
+		} \
+		ep8 = HnswMorphCacheNbMetaEpoch8(hdr.nb_meta); \
+		if (unlikely(ep8 == 0 && sq->sp_curr_epoch > 0)) \
+		{ \
+			late_idxs_out[n_late++] = j; \
+			continue; \
+		} \
+		cur_gen = HnswDistFilterReadBlkGen(sq->rel_hash, blkno); \
+		if (unlikely((cur_gen & UINT64CONST(0xFFFF)) != 0 || \
+					 (uint16) (cur_gen >> 16) != hdr.elem_gen16)) \
+		{ \
+			late_idxs_out[n_late++] = j; \
+			continue; \
+		} \
+		sp_flags = HnswMorphCacheFrameSpFlags(fw); \
+		rec_tier = HnswMorphCacheFrameTier(fw); \
+		rec_pca_blocks = HnswMorphCacheFramePcaBlocks(fw); \
+		rec_block0_i8 = HnswMorphCacheFrameBlock0I8(fw); \
+		if (likely(ep8 == curr_ep8 && curr_qp_ok)) \
+		{ \
+			qp = curr_qp; \
+			basis_epoch = (uint16) sq->sp_curr_epoch; \
+		} \
+		else \
+		{ \
+			qp = HnswMorphCacheResolveSlowQueryEpochAvx2(sq, ep8, sp_flags, &basis_epoch); \
+			if (unlikely(qp == NULL)) \
+			{ \
+				late_idxs_out[n_late++] = j; \
+				continue; \
+			} \
+		} \
+		l1_sec_bytes = HnswMorphCacheL1SectionBytesFromFrame(fw, dim); \
+		if (unlikely((uint32) sizeof(HnswMorphCacheRecHdr) + l1_sec_bytes > rec_bytes)) \
+		{ \
+			late_idxs_out[n_late++] = j; \
+			continue; \
+		} \
+		extra_off = (uint32) sizeof(HnswMorphCacheRecHdr); \
+		if (is_l2) \
+		{ \
+			half_norm2_x = hdr.scalar0; \
+			memcpy(&dot_x_mu, rec_ptr + extra_off, sizeof(float)); \
+			extra_off += sizeof(float); \
+		} \
+		else \
+		{ \
+			half_norm2_x = 0.0f; \
+			dot_x_mu = hdr.scalar0; \
+		} \
+		norm2_res = HnswMorphCacheBf16ToFloat(hdr.norm2_res_bf16); \
+		scale_res = hdr.scale_res; \
+		l1_ptr = rec_ptr + extra_off; \
+		if (rec_pca_blocks > 0) \
+		{ \
+			if (unlikely(!qp->r_active || qp->num_pca_blocks != rec_pca_blocks || \
+						 qp->block0_i8 != rec_block0_i8)) \
+			{ \
+				late_idxs_out[n_late++] = j; \
+				continue; \
+			} \
+			top_est = HnswSpectralEvalTopBlocksAvx2(qp, l1_ptr, rec_pca_blocks, rec_block0_i8, \
+													&var_dot_top); \
+			res_ptr = l1_ptr + HnswSpectralTopBytes(rec_pca_blocks, rec_block0_i8); \
+		} \
+		else \
+			res_ptr = l1_ptr; \
+		{ \
+			bool		x_uses_mu = ((sp_flags & HNSW_SPECTRAL_FLAG_USES_MU) != 0); \
+			mu_term = (qp->q_uses_mu ? dot_x_mu : 0.0f) + \
+				(x_uses_mu ? qp->q_dot_mu : 0.0f) - \
+				((qp->q_uses_mu && x_uses_mu) ? qp->norm2_mu : 0.0f); \
+		} \
+		mu_plus_top = mu_term + top_est; \
+		target_dot = is_l2 ? (half_q_minus_cutoff + half_norm2_x) : (-cutoff_dist); \
+		clamped_tier = HnswMorphCacheClampTier((int) dim, rec_tier); \
+		res_bytes = (int) HnswMorphCacheTierResBytes((int) dim, clamped_tier); \
+		m_bits = res_bytes << 3; \
+		if (unlikely(scale_res == 0.0f)) \
+		{ \
+			dot_b1 = 0; \
+			res_est = 0.0f; \
+			dot_est = mu_plus_top; \
+		} \
+		else if (have_cutoff && rec_tier >= HNSW_MORPHCACHE_TIER_L1 && qp->prog_chunks1 > 0) \
+		{ \
+			int			p_chunks = (int) qp->prog_chunks1; \
+			int			p_bytes = p_chunks << 5; \
+			int32		dot_p = DOT_PLANE_FN(qp->q_res_i8, res_ptr, p_chunks); \
+			float		scale_p = scale_res * qp->prog_scale_mult; \
+			float		res_est_p = qp->q_scale_res * (float) ((dot_p << 1) - qp->C_q_prog) * scale_p; \
+			float		margin_p = target_dot - (mu_plus_top + res_est_p); \
+			if (margin_p > 0.0f) \
+			{ \
+				float		err_p = ((float) (p_chunks << 8) * scale_p * scale_p - norm2_res) * inv_padded_m1; \
+				float		cos2_p = (res_est_p * res_est_p) / (qp->q_res_norm2 * norm2_res + 1e-20f); \
+				float		omc_p = 1.0f - cos2_p; \
+				float		var_p; \
+				if (err_p < 0.0f) \
+					err_p = 0.0f; \
+				if (omc_p < 0.05f) \
+					omc_p = 0.05f; \
+				var_p = qp->q_res_norm2 * err_p * omc_p + var_dot_top; \
+				if (margin_p * margin_p >= 4.0f * var_p) \
+				{ \
+					pg_read_barrier(); \
+					if (unlikely(ring_off < pg_atomic_read_u64(&ctrl->tail_off))) \
+					{ \
+						late_idxs_out[n_late++] = j; \
+						continue; \
+					} \
+					if (mark_hits) \
+						HnswMorphCacheMarkDirHit(dir_hits[j].set_idx, dir_hits[j].way, meta, false); \
+					code_hits++; \
+					continue; \
+				} \
+			} \
+			dot_b1 = dot_p + DOT_BYTES_FN(qp->q_res_i8 + (p_chunks << 8), \
+										  res_ptr + p_bytes, \
+										  l1_bytes - p_bytes); \
+		} \
+		else \
+		{ \
+			dot_b1 = DOT_BYTES_FN(qp->q_res_i8, res_ptr, res_bytes); \
+		} \
+		res_est = qp->q_scale_res * (float) ((dot_b1 << 1) - qp->C_q_tier[clamped_tier]) * scale_res; \
+		dot_est = mu_plus_top + res_est; \
+		if (have_cutoff && dot_est <= target_dot) \
+		{ \
+			if (rec_tier != HNSW_MORPHCACHE_TIER_L2) \
+			{ \
+				pg_read_barrier(); \
+				if (unlikely(ring_off < pg_atomic_read_u64(&ctrl->tail_off))) \
+				{ \
+					late_idxs_out[n_late++] = j; \
+					continue; \
+				} \
+				if (mark_hits) \
+					HnswMorphCacheMarkDirHit(dir_hits[j].set_idx, dir_hits[j].way, meta, false); \
+				code_hits++; \
+				if (rec_tier < HNSW_MORPHCACHE_TIER_L1) \
+					subbit_evals++; \
+				continue; \
+			} \
+			{ \
+				float		err_b1 = ((float) m_bits * scale_res * scale_res - norm2_res) * inv_padded_m1; \
+				float		cos2 = (res_est * res_est) / (qp->q_res_norm2 * norm2_res + 1e-20f); \
+				float		omc = 1.0f - cos2; \
+				float		margin1 = target_dot - dot_est; \
+				if (err_b1 < 0.0f) \
+					err_b1 = 0.0f; \
+				if (omc < 0.05f) \
+					omc = 0.05f; \
+				var_dot = qp->q_res_norm2 * err_b1 * omc + var_dot_top; \
+				if (margin1 * margin1 > 4.0f * var_dot) \
+				{ \
+					pg_read_barrier(); \
+					if (unlikely(ring_off < pg_atomic_read_u64(&ctrl->tail_off))) \
+					{ \
+						late_idxs_out[n_late++] = j; \
+						continue; \
+					} \
+					if (mark_hits) \
+						HnswMorphCacheMarkDirHit(dir_hits[j].set_idx, dir_hits[j].way, meta, false); \
+					code_hits++; \
+					continue; \
+				} \
+			} \
+		} \
+		if (rec_tier == HNSW_MORPHCACHE_TIER_L2 && scale_res > 0.0f) \
+		{ \
+			uint32		l2_off = (uint32) sizeof(HnswMorphCacheRecHdr) + l1_sec_bytes; \
+			uint32		l2_tot = (uint32) sizeof(HnswMorphCacheL2Hdr) + (uint32) l1_bytes; \
+			if (likely(l2_off + l2_tot <= rec_bytes)) \
+			{ \
+				HnswMorphCacheL2Hdr l2_hdr; \
+				int32		dot_b2; \
+				int32		dot_2b; \
+				float		res_est_2; \
+				float		cos2_2; \
+				float		omc_2; \
+				memcpy(&l2_hdr, rec_ptr + l2_off, sizeof(HnswMorphCacheL2Hdr)); \
+				dot_b2 = DOT_BYTES_FN(qp->q_res_i8, rec_ptr + l2_off + sizeof(HnswMorphCacheL2Hdr), l1_bytes); \
+				dot_2b = (dot_b1 << 1) + dot_b2; \
+				res_est_2 = qp->q_scale_res * ((float) dot_2b - 1.5f * (float) qp->C_q) * l2_hdr.scale_l2; \
+				dot_est = mu_plus_top + res_est_2; \
+				used_l2 = true; \
+				if (have_cutoff && dot_est <= target_dot) \
+				{ \
+					pg_read_barrier(); \
+					if (unlikely(ring_off < pg_atomic_read_u64(&ctrl->tail_off))) \
+					{ \
+						late_idxs_out[n_late++] = j; \
+						continue; \
+					} \
+					if (mark_hits) \
+						HnswMorphCacheMarkDirHit(dir_hits[j].set_idx, dir_hits[j].way, meta, false); \
+					code_hits++; \
+					l2_evals++; \
+					continue; \
+				} \
+				cos2_2 = (res_est_2 * res_est_2) / (qp->q_res_norm2 * norm2_res + 1e-20f); \
+				omc_2 = 1.0f - cos2_2; \
+				if (omc_2 < 0.05f) \
+					omc_2 = 0.05f; \
+				var_dot = qp->q_res_norm2 * l2_hdr.err_coef_l2 * omc_2 + var_dot_top; \
+			} \
+		} \
+		if (!used_l2) \
+		{ \
+			float		err_b1 = ((float) m_bits * scale_res * scale_res - norm2_res) * inv_padded_m1; \
+			float		cos2 = (res_est * res_est) / (qp->q_res_norm2 * norm2_res + 1e-20f); \
+			float		omc = 1.0f - cos2; \
+			if (err_b1 < 0.0f) \
+				err_b1 = 0.0f; \
+			if (omc < 0.05f) \
+				omc = 0.05f; \
+			var_dot = qp->q_res_norm2 * err_b1 * omc + var_dot_top; \
+		} \
+		pg_read_barrier(); \
+		if (unlikely(ring_off < pg_atomic_read_u64(&ctrl->tail_off))) \
+		{ \
+			late_idxs_out[n_late++] = j; \
+			continue; \
+		} \
+		if (mark_hits) \
+			HnswMorphCacheMarkDirHit(dir_hits[j].set_idx, dir_hits[j].way, meta, false); \
+		code_hits++; \
+		if (used_l2) \
+			l2_evals++; \
+		if (rec_tier < HNSW_MORPHCACHE_TIER_L1) \
+			subbit_evals++; \
+		{ \
+			float		sigma_dot = (var_dot > 0.0f) ? sqrtf(var_dot) : 0.0f; \
+			float		d_hat; \
+			float		sigma_d; \
+			HnswMorphCacheBatchAccept *ao = &acc_out[n_acc++]; \
+			if (is_l2) \
+			{ \
+				d_hat = sq->norm2_q + 2.0f * half_norm2_x - 2.0f * dot_est; \
+				if (d_hat < 0.0f) \
+					d_hat = 0.0f; \
+				sigma_d = 2.0f * sigma_dot; \
+			} \
+			else \
+			{ \
+				d_hat = -dot_est; \
+				sigma_d = sigma_dot; \
+			} \
+			ao->idx = j; \
+			ao->ev.dist_hat = d_hat; \
+			ao->ev.sigma = sigma_d; \
+			ao->ev.neighborPage = hdr.neighborPage; \
+			ao->ev.neighborOffno = HnswMorphCacheNbMetaOffno(hdr.nb_meta); \
+			ao->ev.level = HnswMorphCacheNbMetaLevel(hdr.nb_meta); \
+			ao->ev.version = HnswMorphCacheNbMetaVersion(hdr.nb_meta); \
+			ao->ev.tier = rec_tier; \
+			ao->ev.has_adj = ((sp_flags & HNSW_MORPHCACHE_FLAG_HAS_ADJ) != 0); \
+			ao->ev.used_l2 = used_l2; \
+			ao->ev.stale_epoch = ((uint32) basis_epoch < sq->sp_curr_epoch); \
+		} \
+	} \
+	*n_acc_out = n_acc; \
+	*n_late_out = n_late; \
+	*code_hits_out += code_hits; \
+	*l2_evals_out += l2_evals; \
+	*subbit_evals_out += subbit_evals; \
+}
+
+HNSW_MORPHCACHE_DEFINE_EVAL_HIT_BATCH(HnswMorphCacheEvalHitBatchAvx2, HNSW_DIST_FILTER_TARGET_AVX2, HnswDistFilterDot1BitPlaneAvx2, HnswDistFilterDot1BitBytesAvx2)
+HNSW_MORPHCACHE_DEFINE_EVAL_HIT_BATCH(HnswMorphCacheEvalHitBatchVnni, HNSW_DIST_FILTER_TARGET_VNNI, HnswDistFilterDot1BitPlaneVnni, HnswDistFilterDot1BitBytesVnni)
+#endif
+
+void
+HnswMorphCacheEvalHitBatch(HnswDistFilterQuery *sq,
+					 const BlockNumber *blknos,
+					 const OffsetNumber *offnos,
+					 const HnswMorphCacheDirHit *dir_hits,
+					 const uint8 *hit_idxs,
+					 int n_hits,
+					 float cutoff_dist,
+					 bool have_cutoff,
+					 bool mark_hits,
+					 HnswMorphCacheBatchAccept *acc_out,
+					 int *n_acc_out,
+					 uint8 *late_idxs_out,
+					 int *n_late_out,
+					 uint32 *code_hits_out,
+					 uint32 *l2_evals_out,
+					 uint32 *subbit_evals_out)
+{
+#ifdef HNSW_DIST_FILTER_CAN_AVX2
+	if (likely(hnsw_dist_filter_cpu_ok))
+	{
+		if (hnsw_dist_filter_cpu_vnni)
+			HnswMorphCacheEvalHitBatchVnni(sq, blknos, offnos, dir_hits, hit_idxs, n_hits,
+									 cutoff_dist, have_cutoff, mark_hits,
+									 acc_out, n_acc_out, late_idxs_out, n_late_out,
+									 code_hits_out, l2_evals_out, subbit_evals_out);
+		else
+			HnswMorphCacheEvalHitBatchAvx2(sq, blknos, offnos, dir_hits, hit_idxs, n_hits,
+									 cutoff_dist, have_cutoff, mark_hits,
+									 acc_out, n_acc_out, late_idxs_out, n_late_out,
+									 code_hits_out, l2_evals_out, subbit_evals_out);
+		return;
+	}
+#endif
+	*n_acc_out = 0;
+	for (int k = 0; k < n_hits; k++)
+		late_idxs_out[k] = hit_idxs[k];
+	*n_late_out = n_hits;
 }

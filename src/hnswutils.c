@@ -1191,7 +1191,7 @@ HnswLoadUnvisitedBody(BlockNumber neighborPage, OffsetNumber neighborOffno,
 								hnsw_enable_prefetch &&
 								calico_is_active() && !RelationUsesLocalBuffers(index));
 	const bool	use_dist_filter = (dist_filter_active && use_prefetch && lc == 0 &&
-							  tuple_prefetch_bytes > 2048 &&
+							  tuple_prefetch_bytes > 0 &&
 							  hnsw_enable_dist_filter && hnsw_dist_filter_tags != NULL &&
 							  hnsw_dist_filter_cpu_ok && key_hashes_out != NULL);
 	BlockNumber batch_blocknums[HNSW_MAX_M * 2];

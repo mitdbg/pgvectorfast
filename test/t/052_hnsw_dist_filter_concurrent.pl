@@ -21,14 +21,14 @@ sub make_unit_vec
 my $node = PostgreSQL::Test::Cluster->new('dist_filter_concurrent');
 $node->init;
 $node->append_conf('postgresql.conf',
-	"shared_preload_libraries = 'vectorfast'\nshared_buffers = '32MB'\nhnsw.dist_filter_cache_mb = 4\nautovacuum = off\njit = off\n");
+	"shared_preload_libraries = 'vectorfast'\nshared_buffers = '32MB'\nhnsw.morph_cache_size = '4MB'\nhnsw.enable_morphcache = off\nautovacuum = off\njit = off\n");
 $node->start;
 
 $node->safe_psql('postgres', 'CREATE EXTENSION vectorfast;');
 is($node->safe_psql('postgres', 'SELECT calico.status();'), 'calico',
 	'distance-filter test node activates Calico');
-is($node->safe_psql('postgres', 'SHOW hnsw.dist_filter_cache_mb;'), '4',
-	'hnsw.dist_filter_cache_mb GUC configured to 4');
+is($node->safe_psql('postgres', 'SHOW hnsw.morph_cache_size;'), '4MB',
+	'hnsw.morph_cache_size GUC configured to 4MB');
 
 $node->safe_psql('postgres', q{
 	SELECT setseed(0.424242);
@@ -158,14 +158,14 @@ $node->stop;
 my $oom_node = PostgreSQL::Test::Cluster->new('dist_filter_oom');
 $oom_node->init;
 $oom_node->append_conf('postgresql.conf',
-	"shared_preload_libraries = 'vectorfast'\nshared_buffers = '8MB'\nhnsw.dist_filter_cache_mb = -1\nautovacuum = off\njit = off\n");
+	"shared_preload_libraries = 'vectorfast'\nshared_buffers = '8MB'\nhnsw.morph_cache_size = -1\nhnsw.enable_morphcache = off\nautovacuum = off\njit = off\n");
 $oom_node->start;
 
 $oom_node->safe_psql('postgres', 'CREATE EXTENSION vectorfast;');
 is($oom_node->safe_psql('postgres', 'SELECT calico.status();'), 'calico',
 	'OOM distance-filter test node activates Calico');
-is($oom_node->safe_psql('postgres', 'SHOW hnsw.dist_filter_cache_mb;'), '-1',
-	'OOM node uses auto 20% distance filter cache budget (-1)');
+is($oom_node->safe_psql('postgres', 'SHOW hnsw.morph_cache_size;'), '-1',
+	'OOM node uses auto 20% MorphCache budget (-1)');
 
 $oom_node->safe_psql('postgres', q{
 	SELECT setseed(0.737373);

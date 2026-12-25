@@ -39,7 +39,7 @@ static const struct config_enum_entry hnsw_dist_filter_mode_options[] = {
 	{"rabitq_ssd", HNSW_DF_MODE_RABITQ_SSD, false},
 	{"exrabitq_2b", HNSW_DF_MODE_EXRABITQ_2B, false},
 	{"exrabitq_4b", HNSW_DF_MODE_EXRABITQ_4B, false},
-	{"spectral_split", HNSW_DF_MODE_SPECTRAL_SPLIT, false},
+	{"morphcache", HNSW_DF_MODE_MORPHCACHE, false},
 	{NULL, 0, false}
 };
 
@@ -130,19 +130,24 @@ HnswInit(void)
 							 NULL, &hnsw_enable_dist_filter,
 							 true, PGC_USERSET, 0, NULL, NULL, NULL);
 
+	DefineCustomBoolVariable("hnsw.enable_morphcache", "Enables unified MorphCache cache (codes + compressed layer-0 adjacency) for HNSW search",
+							 NULL, &hnsw_enable_morphcache,
+							 true, PGC_USERSET, 0, NULL, NULL, NULL);
+
 	DefineCustomEnumVariable("hnsw.dist_filter_mode", "Selects the distance filter coding scheme",
 							 NULL, &hnsw_dist_filter_mode,
 							 HNSW_DF_MODE_BITPLANE, hnsw_dist_filter_mode_options,
 							 PGC_USERSET, 0, NULL, NULL, NULL);
 
-	DefineCustomIntVariable("hnsw.spectral_max_tiers", "Maximum progressive tiers for spectral_split distance filter (1..4)",
-							NULL, &hnsw_spectral_max_tiers,
-							2, 1, HNSW_SPECTRAL_MAX_TIERS_LIMIT, PGC_USERSET, 0, NULL, NULL, NULL);
+	DefineCustomIntVariable("hnsw.morphcache_max_tiers", "Maximum progressive tiers for morphcache distance filter (1..4)",
+							NULL, &hnsw_morphcache_max_tiers,
+							2, 1, HNSW_MORPHCACHE_MAX_TIERS_LIMIT, PGC_USERSET, 0, NULL, NULL, NULL);
 
 	if (process_shared_preload_libraries_in_progress)
-		DefineCustomIntVariable("hnsw.dist_filter_cache_mb", "Shared memory budget in MB for HNSW distance filter cache (-1 = ~20% of shared_buffers)",
-								NULL, &hnsw_dist_filter_cache_mb,
-								-1, -1, 65536, PGC_POSTMASTER, 0, NULL, NULL, NULL);
+		DefineCustomIntVariable("hnsw.morph_cache_size", "Shared memory budget for MorphCache (-1 = ~20% of shared_buffers, 0 = disabled)",
+								"Accepts PostgreSQL memory units (e.g. '512MB', '2GB').",
+								&hnsw_morph_cache_size,
+								-1, -1, 262144, PGC_POSTMASTER, GUC_UNIT_MB, NULL, NULL, NULL);
 
 	MarkGUCPrefixReserved("hnsw");
 }

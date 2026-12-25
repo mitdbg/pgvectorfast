@@ -57,7 +57,7 @@ $node->safe_psql('postgres', 'CREATE EXTENSION vectorfast;');
 is($node->safe_psql('postgres', 'SELECT calico.status();'), 'calico',
     'one command activates before returning');
 is($node->safe_psql('postgres', q{SELECT extversion FROM pg_extension WHERE extname = 'vectorfast'}),
-    '0.2.2', 'fresh installation uses the new version');
+    '0.3.0', 'fresh installation uses the new version');
 is($node->safe_psql('postgres', q{
     SELECT string_agg(extname, ',' ORDER BY extname) FROM pg_extension
     WHERE extname IN ('vector', 'calico', 'vectorfast');
@@ -82,7 +82,12 @@ my $index_oid = $node->safe_psql('postgres', q{SELECT 'items_embedding_idx'::reg
 $node->safe_psql('postgres', q{CREATE EXTENSION vectorfast VERSION '0.2.1';});
 $node->safe_psql('postgres', 'ALTER EXTENSION vectorfast UPDATE;');
 is($node->safe_psql('postgres', q{SELECT extversion FROM pg_extension WHERE extname = 'vectorfast'}),
-    '0.2.2', 'version 0.2.1 upgrades to 0.2.2');
+    '0.3.0', 'version 0.2.1 upgrades to 0.3.0');
+$node->safe_psql('postgres', 'DROP EXTENSION vectorfast;');
+$node->safe_psql('postgres', q{CREATE EXTENSION vectorfast VERSION '0.2.2';});
+$node->safe_psql('postgres', 'ALTER EXTENSION vectorfast UPDATE;');
+is($node->safe_psql('postgres', q{SELECT extversion FROM pg_extension WHERE extname = 'vectorfast'}),
+    '0.3.0', 'version 0.2.2 upgrades to 0.3.0');
 is($node->safe_psql('postgres', q{SELECT 'vector'::regtype::oid;}), $oid,
     'existing vector type retained');
 is($node->safe_psql('postgres', q{SELECT 'items_embedding_idx'::regclass::oid;}), $index_oid,

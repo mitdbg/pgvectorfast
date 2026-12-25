@@ -39,15 +39,112 @@
 #define HNSW_DIST_FILTER_BLKGEN_MASK	(HNSW_DIST_FILTER_BLKGEN_BUCKETS - 1U)
 #define HNSW_DIST_FILTER_L2_FLAG		0x8000U
 #define HNSW_DIST_FILTER_TIER_MASK		0xE000U
-#define HNSW_SPECTRAL_MAX_TIERS_LIMIT	4
-#define HNSW_SPECTRAL_RANK				32
+#define HNSW_MORPHCACHE_MAX_TIERS_LIMIT	4
+#define HNSW_SPECTRAL_BLOCK_DIMS		32
+#define HNSW_SPECTRAL_BLOCK_I4_BYTES	18	/* 2B fp16 scale + 16B split-half nibbles */
+#define HNSW_SPECTRAL_BLOCK_I8_BYTES	34	/* 2B fp16 scale + 32B signed int8 */
+#define HNSW_SPECTRAL_MAX_BLOCKS		5
+#define HNSW_SPECTRAL_RANK				(HNSW_SPECTRAL_MAX_BLOCKS * HNSW_SPECTRAL_BLOCK_DIMS)	/* 160 */
+#define HNSW_SPECTRAL_MAX_TOP_BYTES		(HNSW_SPECTRAL_BLOCK_I8_BYTES + (HNSW_SPECTRAL_MAX_BLOCKS - 1) * HNSW_SPECTRAL_BLOCK_I4_BYTES)	/* 106 */
 #define HNSW_SPECTRAL_RESERVOIR_CAP		512
+
+static inline int
+HnswSpectralMaxFitRank(int dim, int num_samples)
+{
+	int			r = HNSW_SPECTRAL_RANK;
+
+	if (dim / 2 < r)
+		r = dim / 2;
+	if (num_samples / 2 < r)
+		r = num_samples / 2;
+	return r & ~31;
+}
+
+static inline uint32
+HnswSpectralTopBytes(uint8 num_blocks, bool block0_i8)
+{
+	if (num_blocks == 0)
+		return 0U;
+	return block0_i8
+		? (uint32) (HNSW_SPECTRAL_BLOCK_I8_BYTES + (uint32) (num_blocks - 1U) * HNSW_SPECTRAL_BLOCK_I4_BYTES)
+		: ((uint32) num_blocks * (uint32) HNSW_SPECTRAL_BLOCK_I4_BYTES);
+}
+
+static inline int
+HnswSpectralActiveRank(int dim)
+{
+	return (dim <= 384) ? 32 : 64;
+}
+
+static inline int
+HnswMorphCacheTopPayloadBytes(int dim)
+{
+	return (dim <= 384) ? HNSW_SPECTRAL_BLOCK_I4_BYTES : (HNSW_SPECTRAL_BLOCK_I4_BYTES * 2);
+}
 #define HNSW_SPECTRAL_MAX_EPOCHS		4
 #define HNSW_SPECTRAL_MAX_RELS			4
 
 #define HNSW_SPECTRAL_FLAG_R_ACTIVE		0x01U
 #define HNSW_SPECTRAL_FLAG_USES_MU		0x02U
 #define HNSW_SPECTRAL_FLAG_RES_1B		0x04U
+#define HNSW_MORPHCACHE_FLAG_HAS_L2			0x10U
+#define HNSW_MORPHCACHE_FLAG_HAS_ADJ			0x20U
+
+/* Extra readable zero-filled guard page past ring_base + ring_cap for SIMD over-reads */
+#define HNSW_MORPHCACHE_TAIL_GUARD_BYTES		4096U
+
+/* 4-tier Adaptive Precision Tiering for MorphCache residual bitplanes */
+#define HNSW_MORPHCACHE_TIER_Q25				0U	/* 0.25-bit/dim prefix (padded >= 768) */
+#define HNSW_MORPHCACHE_TIER_Q50				1U	/* 0.50-bit/dim prefix (padded >= 512) */
+#define HNSW_MORPHCACHE_TIER_L1				2U	/* 1.00-bit/dim full rotated residual */
+#define HNSW_MORPHCACHE_TIER_L2				3U	/* 2.00-bit/dim (L1 + 2nd bitplane) */
+
+static inline uint32
+HnswMorphCacheTierResBytes(int dim, uint8 tier)
+{
+	uint32		padded = (((uint32) dim + 127U) >> 7) << 7;
+	uint32		l1_bytes = padded >> 3;
+
+	if (tier >= HNSW_MORPHCACHE_TIER_L1 || padded < 512U)
+		return l1_bytes;
+	if (tier == HNSW_MORPHCACHE_TIER_Q50 || padded < 768U)
+		return l1_bytes >> 1;
+	return l1_bytes >> 2;
+}
+
+static inline uint8
+HnswMorphCacheMinTier(int dim)
+{
+	uint32		padded = (((uint32) dim + 127U) >> 7) << 7;
+
+	if (padded >= 768U)
+		return HNSW_MORPHCACHE_TIER_Q25;
+	if (padded >= 512U)
+		return HNSW_MORPHCACHE_TIER_Q50;
+	return HNSW_MORPHCACHE_TIER_L1;
+}
+
+static inline uint8
+HnswMorphCacheClampTier(int dim, uint8 tier)
+{
+	uint32		padded = (((uint32) dim + 127U) >> 7) << 7;
+
+	if (tier >= HNSW_MORPHCACHE_TIER_L2)
+		return HNSW_MORPHCACHE_TIER_L2;
+	if (tier == HNSW_MORPHCACHE_TIER_L1 || padded < 512U)
+		return HNSW_MORPHCACHE_TIER_L1;
+	if (tier == HNSW_MORPHCACHE_TIER_Q50 || padded < 768U)
+		return HNSW_MORPHCACHE_TIER_Q50;
+	return HNSW_MORPHCACHE_TIER_Q25;
+}
+
+typedef struct HnswMorphCacheL2Hdr
+{
+	float		scale_l2;
+	float		err_coef_l2;
+}			HnswMorphCacheL2Hdr;
+
+struct HnswMorphCacheCtrl;
 
 typedef enum HnswDistFilterMode
 {
@@ -56,7 +153,7 @@ typedef enum HnswDistFilterMode
 	HNSW_DF_MODE_RABITQ_SSD = 2,
 	HNSW_DF_MODE_EXRABITQ_2B = 3,
 	HNSW_DF_MODE_EXRABITQ_4B = 4,
-	HNSW_DF_MODE_SPECTRAL_SPLIT = 5
+	HNSW_DF_MODE_MORPHCACHE = 5
 }			HnswDistFilterMode;
 
 typedef struct HnswDistFilterBucketTags
@@ -118,17 +215,27 @@ typedef struct HnswSpectralQueryEpoch
 	bool		r_active;
 	bool		q_uses_mu;
 	bool		res_1b;
+	uint8		num_pca_blocks;
+	bool		block0_i8;
 	uint16		res_nchunks1;
 	uint16		half_chunks1;
+	uint16		prog_chunks1;
+	float		prog_scale_mult;
 	float		q_dot_mu;
 	float		norm2_mu;
-	float		q_scale_top;
+	float		q_top_ks2_norm2;
+	float		q_top_head_norm2;
+	float		q_top_tail_norm2;
+	float		sum_q_top_blocks[HNSW_SPECTRAL_MAX_BLOCKS];
+	float		q_top_blk_norm2[HNSW_SPECTRAL_MAX_BLOCKS];
 	float		q_scale_res;
 	float		q_res_norm2;
 	float		q_res_ks2_norm2;
 	int32		C_q;
 	int32		C_q_05;
-	int8		q_top_i8[HNSW_SPECTRAL_RANK];
+	int32		C_q_prog;
+	int32		C_q_tier[4];
+	float		q_top_f32[HNSW_SPECTRAL_RANK];
 	int8		q_res_i8[HNSW_DIST_FILTER_MAX_DIM];
 }			HnswSpectralQueryEpoch;
 
@@ -158,6 +265,7 @@ typedef struct HnswDistFilterQuery
 	bool		active;
 	bool		is_l2;
 	bool		is_halfvec;
+	bool		is_ring;
 	bool		l1_has_b2;		/* true for dim <= 2048 (L1=b3+b2, L2=lo2); false for dim > 2048 (L1=b3, L2=b2) */
 	bool		l1_has_lo2;		/* true for dim <= 512 (direct 4-bit b3+b2+lo2 in L1, no L2 needed) */
 	uint8		slot_lines;		/* identical 64B-line stride for both L1 and L2 slots of this dim */
@@ -209,9 +317,10 @@ typedef struct HnswDistFilterStats
 }			HnswDistFilterStats;
 
 extern PGDLLIMPORT bool hnsw_enable_dist_filter;
+extern PGDLLIMPORT bool hnsw_enable_morphcache;
 extern PGDLLIMPORT int hnsw_dist_filter_mode;
-extern PGDLLIMPORT int hnsw_spectral_max_tiers;
-extern PGDLLIMPORT int hnsw_dist_filter_cache_mb;
+extern PGDLLIMPORT int hnsw_morphcache_max_tiers;
+extern PGDLLIMPORT int hnsw_morph_cache_size;
 extern PGDLLIMPORT bool hnsw_dist_filter_cpu_ok;
 extern PGDLLIMPORT bool hnsw_dist_filter_cpu_vnni;
 extern PGDLLIMPORT HnswDistFilterBucketTags *hnsw_dist_filter_tags;
@@ -220,11 +329,70 @@ extern PGDLLIMPORT pg_atomic_uint64 *hnsw_dist_filter_blk_gen;
 extern PGDLLIMPORT pg_atomic_uint32 *hnsw_dist_filter_clock;
 extern PGDLLIMPORT pg_atomic_uint32 *hnsw_dist_filter_group_mode;
 extern PGDLLIMPORT uint32 hnsw_dist_filter_buckets;
+extern PGDLLIMPORT char *hnsw_dist_filter_bulk_base;
+extern PGDLLIMPORT Size hnsw_dist_filter_bulk_bytes;
+extern PGDLLIMPORT struct HnswMorphCacheCtrl *hnsw_morphcache_ctrl;
 extern PGDLLIMPORT HnswDistFilterStats hnsw_dist_filter_stats;
 
 extern Size HnswDistFilterShmemSize(void);
 extern void HnswDistFilterShmemRequest(void);
 extern void HnswDistFilterShmemStartup(void);
+
+extern bool HnswDistFilterAcquireLayout(bool want_morphcache, int dim);
+extern void HnswDistFilterReleaseLayout(void);
+
+extern void HnswSpectralPrepareQueryForRing(HnswDistFilterQuery *sq,
+											Oid dbOid, RelFileNumber relNode,
+											bool is_l2, bool is_halfvec,
+											const Vector *queryVec);
+
+extern bool HnswSpectralEncodeMorphCacheL1L2(const HnswDistFilterQuery *sq,
+									   const void *x_vec_raw,
+									   void *opt_entry, uint64 opt_ver, bool opt_validate,
+									   BlockNumber blkno, uint64 expected_blk_gen,
+									   uint8 target_tier, bool observe_reservoir,
+									   float *half_norm2_out,
+									   float *scale_res_out,
+									   float *dot_x_mu_out,
+									   float *norm2_res_out,
+									   uint16 *basis_epoch_out,
+									   uint8 *sp_flags_out,
+									   uint8 *num_pca_blocks_out,
+									   bool *block0_i8_out,
+									   uint8 *l1_out, int *l1_bytes_out,
+									   HnswMorphCacheL2Hdr *l2_hdr_out,
+									   uint8 *l2_plane_out, int *l2_bytes_out);
+
+typedef struct HnswMorphCacheL1State
+{
+	const HnswSpectralQueryEpoch *qp;
+	float		mu_plus_top;
+	float		var_dot_top;
+	float		half_norm2_x;
+	float		norm2_res;
+	int32		dot_b1;
+}			HnswMorphCacheL1State;
+
+extern bool HnswSpectralResolveEpoch8(Oid dbOid, RelFileNumber relNode,
+									  uint16 dim, uint32 curr_epoch,
+									  uint8 ep8, uint16 *epoch_out);
+
+extern bool HnswSpectralEvalMorphCacheL1(HnswDistFilterQuery *sq,
+								   uint16 basis_epoch, uint8 sp_flags,
+								   uint8 tier,
+								   uint8 num_pca_blocks, bool block0_i8,
+								   float half_norm2_x,
+								   float scale_res,
+								   float dot_x_mu, float norm2_res,
+								   const uint8 *l1_payload,
+								   HnswMorphCacheL1State *st_out,
+								   float *dist_hat_out, float *sigma_out);
+
+extern void HnswSpectralEvalMorphCacheL2(const HnswDistFilterQuery *sq,
+								   const HnswMorphCacheL1State *st,
+								   const HnswMorphCacheL2Hdr *l2_hdr,
+								   const uint8 *l2_plane,
+								   float *dist_hat_out, float *sigma_out);
 
 extern void HnswDistFilterPrepareQuery(HnswDistFilterQuery *sq,
 									   Oid dbOid, RelFileNumber relNode,
@@ -589,6 +757,142 @@ HnswDistFilterDot1BitPlaneVnni(const int8 *q_i8, const uint8 *plane, int nchunks
 	return _mm_cvtsi128_si32(s128);
 }
 
+/*
+ * Single-cache-line sliding byte mask for masked AVX2/VNNI tail reads.
+ * For rem_bytes in 1..31, loading 32 bytes at offset (32 - rem_bytes) yields
+ * 0xFF for bytes 0..rem_bytes-1 and 0x00 for bytes rem_bytes..31.
+ */
+static const uint8 hnsw_morphcache_tail_mask_bytes[64] = {
+	0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+	0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+	0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+	0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+};
+
+/*
+ * Byte-granular 1-bit dot product (AVX2) with zero-padding SIMD over-read.
+ * Caller guarantees plane has at least 32 readable bytes at the final chunk
+ * (guaranteed by stack slack and the 4KB MorphCache tail guard allocation).
+ */
+HNSW_DIST_FILTER_TARGET_AVX2
+static inline int32
+HnswDistFilterDot1BitBytesAvx2(const int8 *q_i8, const uint8 *plane, int nbytes)
+{
+	const __m256i mask_01 = _mm256_set1_epi8(0x01);
+	const __m256i ones = _mm256_set1_epi16(1);
+	__m256i		acc0 = _mm256_setzero_si256();
+	__m256i		acc1 = _mm256_setzero_si256();
+	int			full_chunks = nbytes >> 5;
+	int			rem_bytes = nbytes & 31;
+	__m256i		sum;
+	__m128i		s128;
+
+	for (int c = 0; c < full_chunks; c++)
+	{
+		__m256i		x = _mm256_loadu_si256((const __m256i *) (plane + (c << 5)));
+		const int8 *qp = q_i8 + (c << 8);
+		__m256i		p01 = _mm256_add_epi16(
+			_mm256_maddubs_epi16(_mm256_and_si256(x, mask_01), _mm256_loadu_si256((const __m256i *) (qp + 0))),
+			_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(x, 1), mask_01), _mm256_loadu_si256((const __m256i *) (qp + 32))));
+		__m256i		p23 = _mm256_add_epi16(
+			_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(x, 2), mask_01), _mm256_loadu_si256((const __m256i *) (qp + 64))),
+			_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(x, 3), mask_01), _mm256_loadu_si256((const __m256i *) (qp + 96))));
+		__m256i		p45 = _mm256_add_epi16(
+			_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(x, 4), mask_01), _mm256_loadu_si256((const __m256i *) (qp + 128))),
+			_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(x, 5), mask_01), _mm256_loadu_si256((const __m256i *) (qp + 160))));
+		__m256i		p67 = _mm256_add_epi16(
+			_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(x, 6), mask_01), _mm256_loadu_si256((const __m256i *) (qp + 192))),
+			_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(x, 7), mask_01), _mm256_loadu_si256((const __m256i *) (qp + 224))));
+
+		acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(_mm256_add_epi16(p01, p23), ones));
+		acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(_mm256_add_epi16(p45, p67), ones));
+	}
+
+	if (rem_bytes > 0)
+	{
+		__m256i		tmask = _mm256_loadu_si256((const __m256i *) (hnsw_morphcache_tail_mask_bytes + (32 - rem_bytes)));
+		__m256i		x = _mm256_and_si256(_mm256_loadu_si256((const __m256i *) (plane + (full_chunks << 5))), tmask);
+		const int8 *qp = q_i8 + (full_chunks << 8);
+		__m256i		p01 = _mm256_add_epi16(
+			_mm256_maddubs_epi16(_mm256_and_si256(x, mask_01), _mm256_loadu_si256((const __m256i *) (qp + 0))),
+			_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(x, 1), mask_01), _mm256_loadu_si256((const __m256i *) (qp + 32))));
+		__m256i		p23 = _mm256_add_epi16(
+			_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(x, 2), mask_01), _mm256_loadu_si256((const __m256i *) (qp + 64))),
+			_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(x, 3), mask_01), _mm256_loadu_si256((const __m256i *) (qp + 96))));
+		__m256i		p45 = _mm256_add_epi16(
+			_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(x, 4), mask_01), _mm256_loadu_si256((const __m256i *) (qp + 128))),
+			_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(x, 5), mask_01), _mm256_loadu_si256((const __m256i *) (qp + 160))));
+		__m256i		p67 = _mm256_add_epi16(
+			_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(x, 6), mask_01), _mm256_loadu_si256((const __m256i *) (qp + 192))),
+			_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(x, 7), mask_01), _mm256_loadu_si256((const __m256i *) (qp + 224))));
+
+		acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(_mm256_add_epi16(p01, p23), ones));
+		acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(_mm256_add_epi16(p45, p67), ones));
+	}
+
+	sum = _mm256_add_epi32(acc0, acc1);
+	s128 = _mm_add_epi32(_mm256_castsi256_si128(sum), _mm256_extracti128_si256(sum, 1));
+	s128 = _mm_hadd_epi32(s128, s128);
+	s128 = _mm_hadd_epi32(s128, s128);
+	return _mm_cvtsi128_si32(s128);
+}
+
+HNSW_DIST_FILTER_TARGET_VNNI
+static inline int32
+HnswDistFilterDot1BitBytesVnni(const int8 *q_i8, const uint8 *plane, int nbytes)
+{
+	const __m256i mask_01 = _mm256_set1_epi8(0x01);
+	__m256i		acc0 = _mm256_setzero_si256();
+	__m256i		acc1 = _mm256_setzero_si256();
+	__m256i		acc2 = _mm256_setzero_si256();
+	__m256i		acc3 = _mm256_setzero_si256();
+	int			full_chunks = nbytes >> 5;
+	int			rem_bytes = nbytes & 31;
+	__m256i		sum;
+	__m128i		s128;
+
+	for (int c = 0; c < full_chunks; c++)
+	{
+		__m256i		x = _mm256_loadu_si256((const __m256i *) (plane + (c << 5)));
+		const int8 *qp = q_i8 + (c << 8);
+
+		acc0 = _mm256_dpbusd_epi32(acc0, _mm256_and_si256(x, mask_01), _mm256_loadu_si256((const __m256i *) (qp + 0)));
+		acc1 = _mm256_dpbusd_epi32(acc1, _mm256_and_si256(_mm256_srli_epi16(x, 1), mask_01), _mm256_loadu_si256((const __m256i *) (qp + 32)));
+		acc2 = _mm256_dpbusd_epi32(acc2, _mm256_and_si256(_mm256_srli_epi16(x, 2), mask_01), _mm256_loadu_si256((const __m256i *) (qp + 64)));
+		acc3 = _mm256_dpbusd_epi32(acc3, _mm256_and_si256(_mm256_srli_epi16(x, 3), mask_01), _mm256_loadu_si256((const __m256i *) (qp + 96)));
+		acc0 = _mm256_dpbusd_epi32(acc0, _mm256_and_si256(_mm256_srli_epi16(x, 4), mask_01), _mm256_loadu_si256((const __m256i *) (qp + 128)));
+		acc1 = _mm256_dpbusd_epi32(acc1, _mm256_and_si256(_mm256_srli_epi16(x, 5), mask_01), _mm256_loadu_si256((const __m256i *) (qp + 160)));
+		acc2 = _mm256_dpbusd_epi32(acc2, _mm256_and_si256(_mm256_srli_epi16(x, 6), mask_01), _mm256_loadu_si256((const __m256i *) (qp + 192)));
+		acc3 = _mm256_dpbusd_epi32(acc3, _mm256_and_si256(_mm256_srli_epi16(x, 7), mask_01), _mm256_loadu_si256((const __m256i *) (qp + 224)));
+	}
+
+	if (rem_bytes > 0)
+	{
+		__m256i		tmask = _mm256_loadu_si256((const __m256i *) (hnsw_morphcache_tail_mask_bytes + (32 - rem_bytes)));
+		__m256i		x = _mm256_and_si256(_mm256_loadu_si256((const __m256i *) (plane + (full_chunks << 5))), tmask);
+		const int8 *qp = q_i8 + (full_chunks << 8);
+
+		acc0 = _mm256_dpbusd_epi32(acc0, _mm256_and_si256(x, mask_01), _mm256_loadu_si256((const __m256i *) (qp + 0)));
+		acc1 = _mm256_dpbusd_epi32(acc1, _mm256_and_si256(_mm256_srli_epi16(x, 1), mask_01), _mm256_loadu_si256((const __m256i *) (qp + 32)));
+		acc2 = _mm256_dpbusd_epi32(acc2, _mm256_and_si256(_mm256_srli_epi16(x, 2), mask_01), _mm256_loadu_si256((const __m256i *) (qp + 64)));
+		acc3 = _mm256_dpbusd_epi32(acc3, _mm256_and_si256(_mm256_srli_epi16(x, 3), mask_01), _mm256_loadu_si256((const __m256i *) (qp + 96)));
+		acc0 = _mm256_dpbusd_epi32(acc0, _mm256_and_si256(_mm256_srli_epi16(x, 4), mask_01), _mm256_loadu_si256((const __m256i *) (qp + 128)));
+		acc1 = _mm256_dpbusd_epi32(acc1, _mm256_and_si256(_mm256_srli_epi16(x, 5), mask_01), _mm256_loadu_si256((const __m256i *) (qp + 160)));
+		acc2 = _mm256_dpbusd_epi32(acc2, _mm256_and_si256(_mm256_srli_epi16(x, 6), mask_01), _mm256_loadu_si256((const __m256i *) (qp + 192)));
+		acc3 = _mm256_dpbusd_epi32(acc3, _mm256_and_si256(_mm256_srli_epi16(x, 7), mask_01), _mm256_loadu_si256((const __m256i *) (qp + 224)));
+	}
+
+	sum = _mm256_add_epi32(_mm256_add_epi32(acc0, acc1), _mm256_add_epi32(acc2, acc3));
+	s128 = _mm_add_epi32(_mm256_castsi256_si128(sum), _mm256_extracti128_si256(sum, 1));
+	s128 = _mm_hadd_epi32(s128, s128);
+	s128 = _mm_hadd_epi32(s128, s128);
+	return _mm_cvtsi128_si32(s128);
+}
+
 HNSW_DIST_FILTER_TARGET_AVX2
 static inline int32
 HnswDistFilterDot2BitPlaneAvx2(const int8 *q_i8, const uint8 *plane, int nchunks)
@@ -704,6 +1008,7 @@ typedef struct HnswDistFilterStage1State
 	float		err_coef_hi;
 	float		sp_mu_plus_top;
 	float		sp_norm2_res;
+	float		sp_sigma2_top;
 }			HnswDistFilterStage1State;
 
 static inline int
