@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MorphCache Design — pgvectorfast</title>
+  <meta name="description" content="Architecture of MorphCache, pgvectorfast&#x27;s adaptive-precision shared-memory vector and graph cache.">
+  <link rel="icon" type="image/svg+xml" href="../favicon.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="../styles.css">
+  <script>
+    (function(){var t=localStorage.getItem('pgvf-theme');if(t==='dark'||(!t&&window.matchMedia('(prefers-color-scheme: dark)').matches))document.documentElement.setAttribute('data-theme','dark');})();
+  </script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a href="../index.html" class="brand">
+        <svg width="28" height="28" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+  <line x1="2.0" y1="10.8" x2="8.4" y2="10.8" stroke="#f58518" stroke-width="2.3" stroke-linecap="round"/>
+  <line x1="4.0" y1="15.6" x2="8.2" y2="15.6" stroke="#f58518" stroke-width="2.3" stroke-linecap="round"/>
+  <line x1="2.4" y1="20.4" x2="8.8" y2="20.4" stroke="#fb923c" stroke-width="2.0" stroke-linecap="round"/>
+  <path d="M11.6 10.6 C11.8 7.3 15.0 5.8 19.0 5.8 C23.4 5.8 25.8 8.5 25.8 12.6 L25.8 18.8 C25.8 20.6 27.0 21.3 28.4 20.2 L29.8 22.2 C27.4 24.4 23.2 24.0 22.3 20.5 L21.8 25.8 L16.2 25.8 L16.2 21.6 L12.8 21.6 C10.6 21.6 9.5 19.5 9.5 16.2 C9.5 13.0 10.3 11.4 11.6 10.6 Z" fill="#356c9c"/>
+  <path d="M13.5 13.0 L18.0 9.6 L22.0 11.8 M13.5 13.0 L13.4 18.0 L18.4 16.8 L22.0 11.8 M13.5 13.0 L18.4 16.8" stroke="#ffffff" stroke-opacity="0.72" stroke-width="1.05" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="18.0" y1="9.6" x2="22.0" y2="11.8" stroke="#fb923c" stroke-width="1.35" stroke-linecap="round"/>
+  <circle cx="13.5" cy="13.0" r="1.4" fill="#ffffff"/>
+  <circle cx="13.4" cy="18.0" r="1.25" fill="#bae6fd"/>
+  <circle cx="18.0" cy="9.6" r="1.35" fill="#bae6fd"/>
+  <circle cx="18.4" cy="16.8" r="1.3" fill="#bae6fd"/>
+  <circle cx="22.0" cy="11.8" r="1.85" fill="#f58518"/>
+  <circle cx="22.0" cy="11.8" r="0.75" fill="#ffffff"/>
+  <path d="M21.2 18.7 Q24.1 19.6 26.2 17.6" stroke="#f58518" stroke-width="1.75" stroke-linecap="round"/>
+</svg>
+        <span>pgvectorfast</span>
+        <span class="version-pill">v0.3.0</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="../index.html#benchmarks">Benchmarks</a>
+        <a href="../index.html#architecture">How It Works</a>
+        <a href="../index.html#install">Install</a>
+        <a href="benchmarks.html" class="active">Docs</a>
+        <a href="../index.html#research">Research</a>
+      </nav>
+      <div class="header-actions">
+        <a class="icon-btn" href="https://github.com/mitdbg/pgvectorfast" target="_blank" rel="noopener">GitHub</a>
+        <button class="icon-btn" id="theme-toggle" type="button" aria-label="Toggle color theme">Theme</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container docs-shell">
+    <aside class="docs-sidebar" aria-label="Documentation navigation">
+      <div class="docs-nav-title">Documentation</div>
+      <ul class="docs-nav-list">
+        <li><a href="../index.html">← Overview</a></li>
+        <li><a href="benchmarks.html" class="">Benchmarks &amp; Methodology</a></li>
+<li><a href="morphcache.html" class="active">MorphCache Design</a></li>
+<li><a href="pgvector.html" class="">pgvector SQL Reference</a></li>
+<li><a href="apt.html" class="">Debian APT Repository</a></li>
+      </ul>
+      <div class="docs-nav-title">On This Page</div>
+      <ul class="toc-list">
+        <li class="lvl-2"><a href="#motivation">Motivation</a></li>
+<li class="lvl-2"><a href="#shared-memory-architecture">Shared-Memory Architecture</a></li>
+<li class="lvl-3"><a href="#1-2-choice-16-way-avx2-hashdir">1. 2-Choice 16-Way AVX2 HashDir</a></li>
+<li class="lvl-3"><a href="#2-byte-packed-log-structured-ring">2. Byte-Packed Log-Structured Ring</a></li>
+<li class="lvl-3"><a href="#3-lock-free-reads-and-writevacuum-coherence">3. Lock-Free Reads and Write/VACUUM Coherence</a></li>
+<li class="lvl-2"><a href="#adaptive-spectral-split-codec-q25-q50-l1-l2">Adaptive Spectral-Split Codec (Q25 / Q50 / L1 / L2)</a></li>
+<li class="lvl-2"><a href="#lossless-elias-fano-layer-0-adjacency-compression">Lossless Elias-Fano Layer-0 Adjacency Compression</a></li>
+<li class="lvl-2"><a href="#stateless-noise-vs-gap-io-utility-clock-policy">Stateless Noise-vs-Gap I/O-Utility CLOCK Policy</a></li>
+<li class="lvl-3"><a href="#1-noise-vs-gap-precision-floor-tsafe">1. Noise-vs-Gap Precision Floor (t_safe)</a></li>
+<li class="lvl-3"><a href="#2-utility-ordered-1-rung-per-wrap-clock-reclamation">2. Utility-Ordered 1-Rung-Per-Wrap CLOCK Reclamation</a></li>
+<li class="lvl-3"><a href="#3-single-batch-exact-final-reranking">3. Single-Batch Exact Final Reranking</a></li>
+<li class="lvl-2"><a href="#configuration-and-observability">Configuration and Observability</a></li>
+      </ul>
+    </aside>
+    <article class="prose">
+      <h1 id="morphcache-design-in-pgvectorfast">MorphCache Design in pgvectorfast</h1>
+<p>MorphCache is pgvectorfast&#x27;s unified, adaptive shared-memory cache for high-dimensional HNSW search (<code>dim &gt;= 256</code>, <code>vector</code> and <code>halfvec</code>, L2 / inner product / cosine). It is enabled by default (<code>hnsw.enable_morphcache = on</code>) and requires no schema changes, index rebuilds, or offline quantization.</p>
+<h2 id="motivation">Motivation</h2>
+<p>Even with Calico&#x27;s array-based buffer translation, lock-free optimistic reads, and batched <code>io_uring</code> prefetching, high-dimensional HNSW search (<code>256d</code>–<code>4096d</code>) hits two hardware walls:</p>
+<ol><li><strong>In memory</strong>, each layer-0 hop evaluates up to <code>2M</code> (<code>32</code>) full-precision neighbor vectors (<code>1–16 KiB</code> each), saturating DRAM bandwidth and LLC capacity.</li><li><strong>Larger than memory</strong>, each 8 KiB PostgreSQL page holds only a handful of high-dimensional vectors (one per page at <code>1536d</code>), so graph traversal issues hundreds to thousands of random NVMe reads per query.</li></ol>
+<p>MorphCache solves both problems by caching compact, variable-precision distance codes and lossless compressed layer-0 adjacency lists side by side in a single shared-memory ring buffer, cutting traversal memory footprint by <strong>20–40×</strong> while verifying top candidates against exact vectors in one final batched pass.</p>
+<h2 id="shared-memory-architecture">Shared-Memory Architecture</h2>
+<p>MorphCache uses the <code>hnsw.morph_cache_size</code> shared-memory arena (default <code>-1</code>, auto-sized to ~20% of <code>shared_buffers</code>; accepts PostgreSQL memory units such as <code>&#x27;512MB&#x27;</code> or <code>&#x27;2GB&#x27;</code>). At postmaster startup, the bulk arena is left untouched on demand-zeroed anonymous shared memory so low-dimensional workloads (<code>dim &lt; 256</code>, such as SIFT10M or DEEP10M) pay <strong>zero physical RSS</strong>. On the first <code>dim &gt;= 256</code> HNSW query, the arena is partitioned into two lock-free-readable regions:</p>
+<pre><code class="language-text">+--------------------------------------+--------------------------------------------------+-------+
+| Region 1: HashDir (&lt;= 16.7% arena)   | Region 2: Byte-Packed Log-Structured Ring (&gt;=83%)| 4 KiB |
+| 2-choice 16-way sets (256 B / set)   | [40B Hdr | Top PCA | Res Bits | L2? | EF-Adj?]   | Guard |
++--------------------------------------+--------------------------------------------------+-------+</code></pre>
+<h3 id="1-2-choice-16-way-avx2-hashdir">1. 2-Choice 16-Way AVX2 <code>HashDir</code></h3>
+<p>Each <code>HashDir</code> bucket (<code>HnswMorphCacheDirSet</code>, 256 B = 4 cache lines) stores 16 64-bit tags (<code>key_hash | 1</code>) alongside 16 atomic 64-bit packed metadata words:</p>
+<ul><li><code>bits 0..46</code> (47 b): monotonic logical byte offset <code>ring_off</code></li><li><code>bits 47..57</code> (11 b): exact byte length <code>rec_bytes</code> (1–2040 B)</li><li><code>bit 58</code> (1 b): <code>has_adj</code> (compressed layer-0 adjacency present)</li><li><code>bits 59..60</code> (2 b): precision tier (<code>0 = Q25</code>, <code>1 = Q50</code>, <code>2 = L1</code>, <code>3 = L2</code>)</li><li><code>bits 61..62</code> (2 b): 2-bit saturating CLOCK <code>hits</code> counter</li><li><code>bit 63</code> (1 b): 1-bit CLOCK <code>popped</code> bit (expanded during traversal)</li></ul>
+<p>Insertions use <strong>power-of-two-choices</strong> placement across two independent hash buckets (<code>s1</code>, <code>s2</code>), sustaining &gt;90% directory occupancy with negligible conflict evictions. Lookups scan 16 tags with two AVX2 <code>_mm256_cmpeq_epi64</code> / <code>_mm256_movemask_pd</code> comparisons and read <code>meta</code> lock-free. Once <code>hits</code> saturates at <code>3</code>, hot hubs perform zero atomic RMW traffic on reads.</p>
+<h3 id="2-byte-packed-log-structured-ring">2. Byte-Packed Log-Structured Ring</h3>
+<p>Records are appended sequentially at 1-byte granularity with zero internal fragmentation:</p>
+<pre><code class="language-text">[40B HnswMorphCacheRecHdr]
+[optional 4B dot_x_mu (L2 only)]
+[optional 0..5 adaptive 32-dim PCA blocks]
+[residual bitplane: Q25 / Q50 / L1 bytes]
+[optional L2 section: 8B HnswMorphCacheL2Hdr + L1-sized 2nd bitplane]
+[optional Adj section: 6B HnswMorphCacheAdjHdr + Elias-Fano bitvectors]</code></pre>
+<p>A writer holds <code>ctrl-&gt;ring_lock</code> only while advancing <code>tail_off</code> (with CLOCK rescue/demotion), copying the pre-encoded local record into the ring, and updating <code>HashDir</code>. Encoding and Elias-Fano compression happen entirely lock-free in backend-local stack buffers.</p>
+<h3 id="3-lock-free-reads-and-writevacuum-coherence">3. Lock-Free Reads and Write/VACUUM Coherence</h3>
+<p>Readers never acquire <code>ring_lock</code>:</p>
+<ul><li><strong>Ring reclamation safety</strong>: A 64 KiB quarantine guard band separates <code>head_off</code> from <code>tail_off</code> (plus a 4 KiB zero-filled tail guard past <code>ring_cap</code> for safe SIMD over-reads). After reading a record, the reader executes a read barrier and re-checks <code>ring_off &gt;= tail_off</code>; if reclaimed concurrently, the lookup falls back seamlessly to the Calico / PostgreSQL buffer read path.</li><li><strong>DML &amp; VACUUM coherence (<code>blk_gen</code>)</strong>: A 4096-entry striped table of 64-bit per-block generation counters (<code>hnsw_dist_filter_blk_gen</code>) is incremented around every HNSW element or neighbor page mutation (INSERT, UPDATE, DELETE, VACUUM). Every cached record embeds <code>elem_gen16</code> (and <code>nb_gen16</code> inside <code>HnswMorphCacheAdjHdr</code>). Readers validate <code>blk_gen</code> lock-free after decoding; stale records are transparently ignored and refreshed from disk, ensuring deleted or updated tuples are never returned.</li></ul>
+<h2 id="adaptive-spectral-split-codec-q25-q50-l1-l2">Adaptive Spectral-Split Codec (<code>Q25</code> / <code>Q50</code> / <code>L1</code> / <code>L2</code>)</h2>
+<p>Real embedding distributions vary widely—from strongly low-rank LLM/image embeddings (DBpedia, Fashion-MNIST) to nearly isotropic vectors (NYTimes). MorphCache adapts its representation online without offline training:</p>
+<ol><li><strong>Online Spectral Calibration</strong>: Each high-dimensional relation maintains a 512-vector reservoir in shared memory. Using held-out variance validation and reverse water-filling, MorphCache selects <code>0..5</code> 32-dimensional principal component blocks (<code>34 B</code> signed <code>i8</code> for block 0 when dominant, <code>18 B</code> <code>4-bit</code> for subsequent blocks) and optional mean centering (<code>mu</code>). On isotropic datasets where PCA does not improve accuracy per byte, the energy gate sets <code>pca_blocks = 0</code>, storing zero subspace overhead. Epoch tags (<code>ep8</code>) allow concurrent queries to evaluate older records cleanly during basis updates.</li><li><strong>Prefix-Compatible Rotated Residuals</strong>: The orthogonal residual is rotated with a fast Walsh-Hadamard transform (FWHT) and quantized into four prefix-compatible tiers: - <strong><code>Q25</code> (0.25 bits/dim, <code>padded &gt;= 768</code>)</strong>: first 1/4 of the rotated 1-bit residual plane. - <strong><code>Q50</code> (0.50 bits/dim, <code>padded &gt;= 512</code>)</strong>: first 1/2 of the rotated 1-bit residual plane. - <strong><code>L1</code> (1.00 bits/dim)</strong>: full rotated 1-bit residual plane. - <strong><code>L2</code> (2.00 bits/dim)</strong>: <code>L1</code> plus a Gaussian Lloyd-Max (<code>0.9816 σ</code>) second bitplane.</li><li><strong>Zero-I/O In-RAM Demotion</strong>: Because <code>Q25 ⊂ Q50 ⊂ L1 ⊂ L2</code> are exact byte prefixes, downgrading a record in RAM simply copies the shorter prefix and adjusts <code>scale_res *= old_res_len / new_res_len</code>—requiring zero disk I/O and zero vector re-encoding.</li><li><strong>Progressive AVX2 / AVX-VNNI Screening</strong>: <code>HnswMorphCacheEvalHitBatch</code> scores resident code hits directly from the ring with zero <code>memcpy</code>, using progressive 0.5-bit early-exit on <code>L1</code>/<code>L2</code> records and lazily reading the <code>L2</code> second plane only for candidates within <code>2σ</code> of the beam cutoff. On cache misses, asynchronous <code>io_uring</code> reads are submitted <strong>before</strong> scoring hits, overlapping NVMe latency with SIMD evaluation.</li></ol>
+<h2 id="lossless-elias-fano-layer-0-adjacency-compression">Lossless Elias-Fano Layer-0 Adjacency Compression</h2>
+<p>In larger-than-memory workloads, once neighbor distance codes fit in RAM, graph-hop neighbor list reads (<code>neighborPage</code>) become the dominant sequential I/O bottleneck. MorphCache caches exact layer-0 neighbor TIDs (<code>(blkno &lt;&lt; 16) | offno</code>) inline after the distance code:</p>
+<ul><li>Neighbor TIDs are sorted, compacted by dynamic <code>off_shift</code> (<code>ceil(log2(max_offno))</code>), and encoded with Elias-Fano unary upper + packed lower bitvectors (<code>6 B</code> header + bitvectors, typically ~55–90 B per 32-neighbor list vs 192 B uncompressed).</li><li>Decoding runs in-place from the ring using hardware <code>tzcnt</code> (<code>__builtin_ctzll</code>) and verifies <code>nb_gen16</code> against <code>blk_gen[neighborPage]</code>.</li><li><strong>Zero-re-encode upgrade</strong>: When a popped node hits its distance code in MorphCache but misses its adjacency list (<code>has_adj = false</code>), <code>HnswMorphCacheUpgradeAdjFromCopy</code> reads only <code>neighborPage</code> and appends the compressed Elias-Fano block directly onto the cached code bytes—avoiding both vector-page I/O and code re-encoding.</li></ul>
+<h2 id="stateless-noise-vs-gap-io-utility-clock-policy">Stateless Noise-vs-Gap I/O-Utility CLOCK Policy</h2>
+<p>MorphCache requires no tuning knobs for dataset size <code>N</code>, cache budget, or workload skew. It pairs a stateless precision-floor rule with 1-rung-per-wrap CLOCK degradation over the existing <code>HashDir</code> recency bits (<code>hits</code>, <code>popped</code>):</p>
+<h3 id="1-noise-vs-gap-precision-floor-tsafe">1. Noise-vs-Gap Precision Floor (<code>t_safe</code>)</h3>
+<p>Every 8 queries, MorphCache recomputes <code>target_tier = t_safe</code> directly from live per-query EWMAs of neighbor probes <code>P</code>, frontier distance gap $\Delta_{\text{gap}} = d_{L-1} - d_{k-1}$, and counterfactual per-tier error standard deviations $\sigma(t)$ (measured for free over the final traversal beam with zero extra distance evaluations). It chooses the most compact tier $t \in [\text{min\_tier}, L1]$ satisfying:</p>
+<p>$$\sqrt{2 \ln P} \cdot \sigma(t) \le 1.25 \cdot \Delta_{\text{gap}}$$</p>
+<ul><li>Easy/clustered datasets with wide frontier gaps automatically select compact sub-bit tiers (<code>Q25</code> or <code>Q50</code>), freeing space for more codes and <code>EF-Adj</code>.</li><li>Tight-gap datasets hold higher precision (<code>Q50</code> or <code>L1</code>) to prevent beam distortion and excess final reranking.</li><li>Under code-coverage pressure (<code>CodeHit &lt; 98%</code> after ring wraparound), <code>policy_floor</code> temporarily drops to <code>min_tier</code> (<code>Q25</code> for <code>padded &gt;= 768</code>, <code>Q50</code> for <code>padded &gt;= 512</code>, <code>L1</code> for <code>dim &lt;= 384</code>) so code coverage is protected first.</li></ul>
+<h3 id="2-utility-ordered-1-rung-per-wrap-clock-reclamation">2. Utility-Ordered 1-Rung-Per-Wrap CLOCK Reclamation</h3>
+<p>When appending to a full ring advances <code>tail_off</code>, live records encountered by the CLOCK sweep degrade in reverse order of I/O utility purely in RAM instead of being evicted in one step:</p>
+<ol><li><strong>Shed excess precision above <code>policy_floor</code></strong>: Records above <code>policy_floor</code> step down one tier per wrap (<code>L2 → L1 → Q50 → Q25</code>) while keeping <code>EF-Adj</code>.</li><li><strong>Shed cold adjacency</strong>: Records already at <code>policy_floor</code> that were not expanded since the last sweep (<code>!popped</code>) drop <code>EF-Adj</code> while keeping their distance code.</li><li><strong>Compact cold leaves</strong>: Unhit (<code>hits == 0</code>) code-only leaves step down one tier per wrap to <code>min_tier</code> before eviction, maximizing <code>CodeHit</code>.</li><li><strong>Evict last</strong>: Only unhit code-only leaves already at <code>min_tier</code> are evicted.</li></ol>
+<p>On every wrap, <code>popped</code> is cleared (1-bit CLOCK) and <code>hits</code> decays by <code>hits &gt;&gt;= 1</code>.</p>
+<h3 id="3-single-batch-exact-final-reranking">3. Single-Batch Exact Final Reranking</h3>
+<p>After layer-0 traversal completes, MorphCache sorts the working beam and issues <strong>one</strong> batched <code>io_uring</code> + AVX2 X4 exact-distance verification pass covering:</p>
+<ul><li>the top <code>core_k = max(16, ef_search / 5)</code> candidates, plus</li><li>every remaining candidate whose lower confidence bound $\hat{d}_i - 2\sigma_i$ falls within the $k$-th smallest upper confidence bound $\text{UCB}_k = \text{kth\_smallest}(\hat{d}_j + 2\sigma_j)$.</li></ul>
+<p>Using the $k$-th smallest UCB prevents under-reranking in mixed exact/approximate beams (where an exact disk miss has $\sigma = 0$ while approximate hits have $\sigma &gt; 0$). Verified top-$k$ winners piggyback free tier promotions when headroom permits.</p>
+<h2 id="configuration-and-observability">Configuration and Observability</h2>
+<table><thead><tr><th>Parameter</th><th>Context</th><th>Default</th><th>Description</th></tr></thead><tbody><tr><td><code>hnsw.enable_morphcache</code></td><td>Session / User</td><td><code>on</code></td><td>Enables MorphCache for <code>dim &gt;= 256</code> HNSW layer-0 search (<code>vector</code> and <code>halfvec</code>).</td></tr><tr><td><code>hnsw.morph_cache_size</code></td><td>Postmaster</td><td><code>-1</code></td><td>Shared-memory budget for MorphCache (accepts PostgreSQL memory units such as <code>&#x27;512MB&#x27;</code> or <code>&#x27;2GB&#x27;</code>; <code>-1</code> auto-sizes to ~20% of <code>shared_buffers</code>, <code>0</code> disables).</td></tr><tr><td><code>hnsw.enable_dist_filter</code></td><td>Session / User</td><td><code>on</code></td><td>Fallback distance-filter cache when <code>hnsw.enable_morphcache = off</code>.</td></tr><tr><td><code>hnsw.dist_filter_mode</code></td><td>Session / User</td><td><code>bitplane</code></td><td>Coding scheme used when <code>hnsw.enable_morphcache = off</code> (<code>bitplane</code>, <code>rabitq</code>, <code>rabitq_ssd</code>, <code>exrabitq_2b</code>, <code>exrabitq_4b</code>, <code>morphcache</code>).</td></tr></tbody></table>
+<p>Inspect live MorphCache telemetry for the current backend and shared ring via <code>calico.pool_statistics()</code>:</p>
+<pre><code class="language-sql">SELECT jsonb_pretty(calico.pool_statistics()-&gt;&#x27;morphcache&#x27;);</code></pre>
+<p>Key fields include:</p>
+<ul><li><code>dir_sets</code>, <code>ring_cap</code>: sized <code>HashDir</code> buckets and ring buffer capacity in bytes.</li><li><code>ewma_hit_pct</code>, <code>ewma_adj_hit_pct</code>: live EWMA code-hit and layer-0 adjacency-hit percentages.</li><li><code>target_tier</code>: current stateless precision floor <code>t_safe</code> (<code>0 = Q25</code>, <code>1 = Q50</code>, <code>2 = L1</code>).</li><li><code>avg_adj_bytes</code>: running average Elias-Fano adjacency size in bytes.</li><li><code>code_probes</code>, <code>code_hits</code>, <code>adj_probes</code>, <code>adj_hits</code>, <code>trav_misses</code>, <code>rerank_verified</code>: per-backend search counters.</li><li><code>subbit_evals</code>, <code>l2_evals</code>, <code>rescues</code>, <code>demotions</code>, <code>tier_promotions</code>, <code>zero_reencode_reuses</code>: adaptive tiering and CLOCK lifecycle counters.</li></ul>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div><strong>pgvectorfast v0.3.0</strong> · MIT Data Systems Group (MIT DBG) · PostgreSQL License</div>
+      <div class="footer-links">
+        <a href="../index.html">Home</a>
+        <a href="https://github.com/mitdbg/pgvectorfast" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://hub.docker.com/r/zxjcarrot/pgvectorfast" target="_blank" rel="noopener">Docker Hub</a>
+        <a href="https://pgxn.org/dist/pgvectorfast" target="_blank" rel="noopener">PGXN</a>
+        <a href="apt.html">APT Repo</a>
+      </div>
+    </div>
+  </footer>
+  <script>
+    document.getElementById('theme-toggle').addEventListener('click', function() {
+      var dark = document.documentElement.getAttribute('data-theme') === 'dark';
+      document.documentElement.setAttribute('data-theme', dark ? 'light' : 'dark');
+      localStorage.setItem('pgvf-theme', dark ? 'light' : 'dark');
+    });
+  </script>
+</body>
+</html>

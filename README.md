@@ -1,5 +1,9 @@
+<p align="center">
+  <img src="assets/logo.svg" alt="pgvectorfast logo" width="88" />
+</p>
 <h1 align="center">pgvectorfast</h1>
-<p align="center"><strong>pgvectorfast is a high-performance drop-in enhancement for <a href="PGVECTOR.md">pgvector</a> that accelerates vector similarity search and analytical queries in PostgreSQL using a fast shared buffer pool.</strong></p>
+<p align="center"><strong>pgvectorfast is a high-performance drop-in enhancement for <a href="PGVECTOR.md">pgvector</a> that accelerates vector similarity search and analytical queries in PostgreSQL using a fast buffer pool and adaptive quantization and caching algorithms.</strong></p>
+<p align="center"><a href="https://mitdbg.github.io/pgvectorfast/">Website &amp; Interactive Benchmarks</a> · <a href="BENCHMARKS.md">Detailed Benchmarks</a> · <a href="MORPHCACHE.md">MorphCache Design</a> · <a href="PGVECTOR.md">pgvector Docs</a></p>
 
 Based on [pgvector](https://github.com/pgvector/pgvector/), pgvectorfast is a standard PostgreSQL extension on unmodified PostgreSQL 18 and 19 servers for fast vector similarity search.  It preserves complete SQL and on-disk compatibility with all `pgvector` data types (`vector`, `halfvec`, `bit`, `sparsevec`), distance operators, and index types (`hnsw`, `ivfflat`). See the [pgvector Documentation](PGVECTOR.md) for the full SQL API, index parameters, and usage guide.
 
@@ -8,10 +12,10 @@ Based on [pgvector](https://github.com/pgvector/pgvector/), pgvectorfast is a st
 <table>
   <tr>
     <td width="50%" valign="top">
-      <a href="assets/hnsw_inmem.png"><img src="assets/hnsw_inmem.png" alt="HNSW throughput at 16 GiB RAM on SIFT10M, DEEP10M, and DBpedia for pgvector, Chroma, Qdrant, and pgvectorfast" width="100%" /></a>
+      <a href="assets/hnsw_inmem.png"><img src="assets/hnsw_inmem.png" alt="HNSW throughput at 16 GiB RAM on SIFT10M, DEEP10M, DPR1M, Cohere1M, and DBpedia for pgvector, Chroma, Qdrant, and pgvectorfast" width="100%" /></a>
     </td>
     <td width="50%" valign="top">
-      <a href="assets/hnsw_oom.png"><img src="assets/hnsw_oom.png" alt="HNSW throughput at 2 GiB RAM on SIFT10M, DEEP10M, and DBpedia for pgvector, Chroma, Qdrant, and pgvectorfast" width="100%" /></a>
+      <a href="assets/hnsw_oom.png"><img src="assets/hnsw_oom.png" alt="HNSW throughput at 2 GiB RAM on SIFT10M, DEEP10M, DPR1M, Cohere1M, and DBpedia for pgvector, Chroma, Qdrant, and pgvectorfast" width="100%" /></a>
     </td>
   </tr>
   <tr>
@@ -38,11 +42,17 @@ See [Detailed Benchmark Results](BENCHMARKS.md) for measured recall, latency bre
 
 PostgreSQL's default buffer manager translates every page reference through a partitioned shared hash table and acquires atomic pins and buffer content locks on every page read. Across vector index lookups and analytical scans/joins—and especially during HNSW graph traversal, which performs thousands of irregular neighbor lookups per query—page translation, pin/unpin atomic traffic, and synchronous random I/O become major bottlenecks.
 
-pgvectorfast replaces PostgreSQL's shared buffer manager with the **Calico** buffer pool ([*Making Array-Based Translation Practical for Modern, High-Performance Buffer Management*](https://arxiv.org/abs/2604.00423)), combining three techniques:
+pgvectorfast replaces PostgreSQL's shared buffer manager with the **Calico** buffer pool ([*Making Array-Based Translation Practical for Modern, High-Performance Buffer Management*](https://dl.acm.org/doi/10.1145/3856356)), combining three techniques:
 
 1. **Array-Based Page Translation & Path Caching**: Replaces PostgreSQL's shared buffer lookup hash table and partition locks on hot paths with two-level direct array indexing backed by lazily allocated virtual memory regions, paired with a per-backend relation prefix cache (~100% hit rate on HNSW indexes).
 2. **Lock-Free Optimistic Reads (`calico.optimistic_reads`)**: Encodes lock and version state in each 64-bit translation entry so HNSW traversal reads neighbor vectors and computes L2 or inner-product distances (including normalized cosine search) speculatively without atomic pin/unpin operations or content locks, falling back seamlessly to pinned reads whenever concurrent writes or evictions occur.
 3. **Workload-Aware Group Prefetch (`hnsw.enable_prefetch`)**: Batches neighbor page lookups at each HNSW graph hop to issue parallel translation loads and targeted CPU cache prefetches (`__builtin_prefetch`) for resident pages (memory-level parallelism), alongside batched asynchronous reads via PostgreSQL AIO / `io_uring` for non-resident pages (I/O-level parallelism).
+
+For high-dimensional HNSW search (`dim >= 256`), reading full-precision vectors and graph neighbor lists on every hop quickly saturates memory bandwidth and NVMe I/O. To deal with such use cases, pgvectorfast introduces **MorphCache** (see the [MorphCache Design Doc](MORPHCACHE.md)) on top of Calico to cache compressed vectors and graph structure in shared memory—with no index rebuilds or schema changes—combining three ideas:
+
+1. **Adaptive-Precision Vector Quantization**: Exploits workload skew by keeping frequently accessed or hard-to-distinguish vectors at higher precision while compressing colder vectors more aggressively in memory, preserving accuracy with a single batched rerank of the top candidates at the end of search.
+2. **Unified Vector & Graph Caching**: Stores compact quantized vectors and compressed neighbor lists together in a log-structured cache design, letting most graph hops resolve entirely in RAM.
+3. **Automatic Memory-Pressure Adaptation**: Continuously balances precision against cache coverage without manual tuning—automatically shrinking cold entries in RAM to free space for more cached vectors and neighbor lists when memory is tight, while leaving low-dimensional (`< 256d`) workloads untouched with zero extra RAM overhead.
 
 ## Installation
 
@@ -168,17 +178,23 @@ See the runnable [getting-started example](examples/getting-started.sql) and the
 | --- | --- | --- | --- |
 | `calico.optimistic_reads` | Session / User | `on` | Enables lock-free optimistic tuple reads during HNSW traversal for `vector_l2_ops`, `vector_ip_ops`, and `vector_cosine_ops`. |
 | `hnsw.enable_prefetch` | Session / User | `on` | Enables batched neighbor group prefetching (CPU prefetch + async read batching) during HNSW search. |
+| `hnsw.enable_morphcache` | Session / User | `on` | Enables MorphCache, the adaptive-precision shared-memory vector and graph cache for `dim >= 256` HNSW search. |
+| `hnsw.enable_dist_filter` | Session / User | `on` | Enables the fallback distance filter cache for high-dimensional HNSW search when `hnsw.enable_morphcache` is `off`. |
+| `hnsw.dist_filter_mode` | Session / User | `bitplane` | Selects the fallback distance filter coding scheme when `hnsw.enable_morphcache` is `off` (`bitplane`, `rabitq`, `rabitq_ssd`, `exrabitq_2b`, `exrabitq_4b`, or `morphcache`). |
+| `hnsw.morphcache_max_tiers` | Session / User | `2` | Maximum number of tiers of precision for `hnsw.dist_filter_mode = 'morphcache'` (`1..4`). |
+| `hnsw.morph_cache_size` | Postmaster | `-1` | Shared-memory budget for MorphCache (accepts PostgreSQL memory units such as `'512MB'` or `'2GB'`; `-1` auto-sizes to ~20% of `shared_buffers`, `0` disables; demand-zeroed so `< 256d` indexes consume 0 physical RSS). |
 
 ## Cite pgvectorfast
 If you are using pgvectorfast, please cite our work as follows
 ```bibtex
-@misc{zhou2026calico,
-  title         = {Making Array-Based Translation Practical for Modern, High-Performance Buffer Management},
-  author        = {Xinjing Zhou and Jinming Hu and Andrew Pavlo and Michael Stonebraker},
-  year          = {2026},
-  eprint        = {2604.00423},
-  archivePrefix = {arXiv},
-  primaryClass  = {cs.DB},
-  url           = {https://arxiv.org/abs/2604.00423}
+@article{zhou2026making,
+  title={Making array-based translation practical for modern, high-performance buffer management},
+  author={Zhou, Xinjing and Hu, Jinming and Pavlo, Andrew and Stonebraker, Michael},
+  journal={Proceedings of the ACM on Management of Data},
+  volume={4},
+  number={6},
+  pages={1--28},
+  year={2026},
+  publisher={ACM, New York, NY, USA}
 }
 ```

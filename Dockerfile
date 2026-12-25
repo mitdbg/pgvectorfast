@@ -18,7 +18,7 @@ RUN apt-get update && \
 		make -j"$(nproc)" OPTFLAGS="" && \
 		make install && \
 		mkdir -p /usr/share/doc/pgvectorfast && \
-		cp LICENSE README.md BENCHMARKS.md PGVECTOR.md /usr/share/doc/pgvectorfast && \
+		cp LICENSE README.md BENCHMARKS.md PGVECTOR.md MORPHCACHE.md /usr/share/doc/pgvectorfast && \
 		cp -r examples /usr/share/doc/pgvectorfast && \
 		cd / && \
 		rm -r /tmp/pgvectorfast && \
