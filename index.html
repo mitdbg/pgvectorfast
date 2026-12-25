@@ -1,9 +1,476 @@
 <!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><title>pgvectorfast APT Repository</title></head>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>pgvectorfast — High-Performance Drop-In Vector Search for PostgreSQL</title>
+  <meta name="description" content="pgvectorfast is a drop-in enhancement for pgvector on PostgreSQL 18 and 19, combining the Calico shared buffer pool and MorphCache adaptive caching.">
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+  <script>
+    (function(){var t=localStorage.getItem('pgvf-theme');if(t==='dark'||(!t&&window.matchMedia('(prefers-color-scheme: dark)').matches))document.documentElement.setAttribute('data-theme','dark');})();
+  </script>
+</head>
 <body>
-<h1>pgvectorfast APT Repository</h1>
-<p>Debian (trixie, bookworm) x86-64 packages for <a href="https://github.com/mitdbg/pgvectorfast">pgvectorfast</a>.</p>
-<p>Public signing key: <a href="pgvectorfast.asc">pgvectorfast.asc</a> / <a href="pgvectorfast.gpg">pgvectorfast.gpg</a></p>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a href="#top" class="brand">
+        <svg width="28" height="28" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+          <line x1="2.0" y1="10.8" x2="8.4" y2="10.8" stroke="#f58518" stroke-width="2.3" stroke-linecap="round"/>
+          <line x1="4.0" y1="15.6" x2="8.2" y2="15.6" stroke="#f58518" stroke-width="2.3" stroke-linecap="round"/>
+          <line x1="2.4" y1="20.4" x2="8.8" y2="20.4" stroke="#fb923c" stroke-width="2.0" stroke-linecap="round"/>
+          <path d="M11.6 10.6 C11.8 7.3 15.0 5.8 19.0 5.8 C23.4 5.8 25.8 8.5 25.8 12.6 L25.8 18.8 C25.8 20.6 27.0 21.3 28.4 20.2 L29.8 22.2 C27.4 24.4 23.2 24.0 22.3 20.5 L21.8 25.8 L16.2 25.8 L16.2 21.6 L12.8 21.6 C10.6 21.6 9.5 19.5 9.5 16.2 C9.5 13.0 10.3 11.4 11.6 10.6 Z" fill="#356c9c"/>
+          <path d="M13.5 13.0 L18.0 9.6 L22.0 11.8 M13.5 13.0 L13.4 18.0 L18.4 16.8 L22.0 11.8 M13.5 13.0 L18.4 16.8" stroke="#ffffff" stroke-opacity="0.72" stroke-width="1.05" stroke-linecap="round" stroke-linejoin="round"/>
+          <line x1="18.0" y1="9.6" x2="22.0" y2="11.8" stroke="#fb923c" stroke-width="1.35" stroke-linecap="round"/>
+          <circle cx="13.5" cy="13.0" r="1.4" fill="#ffffff"/>
+          <circle cx="13.4" cy="18.0" r="1.25" fill="#bae6fd"/>
+          <circle cx="18.0" cy="9.6" r="1.35" fill="#bae6fd"/>
+          <circle cx="18.4" cy="16.8" r="1.3" fill="#bae6fd"/>
+          <circle cx="22.0" cy="11.8" r="1.85" fill="#f58518"/>
+          <circle cx="22.0" cy="11.8" r="0.75" fill="#ffffff"/>
+          <path d="M21.2 18.7 Q24.1 19.6 26.2 17.6" stroke="#f58518" stroke-width="1.75" stroke-linecap="round"/>
+        </svg>
+        <span>pgvectorfast</span>
+        <span class="version-pill" id="nav-version">v0.3.0</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="#architecture">How It Works</a>
+        <a href="#install">Install</a>
+        <a href="docs/benchmarks.html">Docs</a>
+        <a href="#research">Research</a>
+      </nav>
+      <div class="header-actions">
+        <a class="icon-btn" href="https://github.com/mitdbg/pgvectorfast" target="_blank" rel="noopener">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+          GitHub
+        </a>
+        <button class="icon-btn" id="theme-toggle" type="button" aria-label="Toggle color theme">
+          <span id="theme-label">Dark</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- Hero -->
+    <section class="hero">
+      <div class="container hero-inner">
+        <h1>Fast vector search and analytics for PostgreSQL.</h1>
+        <p class="hero-lead">
+          <strong>pgvectorfast</strong> is a drop-in enhancement for <code>pgvector</code> on PostgreSQL 18 and 19. It preserves complete SQL and on-disk compatibility across all vector types and indexes while accelerating search and SQL queries with the <strong>Calico</strong> buffer pool and <strong>MorphCache</strong> adaptive caching.
+        </p>
+
+        <div class="hero-actions-row">
+          <a class="btn btn-primary" href="#install">Get Started</a>
+          <a class="btn btn-secondary" href="#benchmarks">Explore Benchmarks</a>
+          <a class="btn btn-secondary" href="docs/morphcache.html">MorphCache Design</a>
+          <div class="sql-pill" role="region" aria-label="One-command activation">
+            <span class="prompt">sql&gt;</span>
+            <code>CREATE EXTENSION vectorfast;</code>
+            <button class="copy-mini" type="button" data-copy="CREATE EXTENSION vectorfast;">Copy</button>
+          </div>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-value accent" id="kpi-inmem">4.6×–6.1×</div>
+            <div class="kpi-label">In-Memory HNSW (16 GiB RAM)</div>
+            <div class="kpi-sub" id="kpi-inmem-sub">vs. pgvector across 5 datasets (up to 3.3× vs. Qdrant)</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-value accent" id="kpi-oom">up to 394×</div>
+            <div class="kpi-label">Larger-Than-Memory HNSW (2 GiB)</div>
+            <div class="kpi-sub" id="kpi-oom-sub">High-dim search vs. pgvector at Recall@10 ≈ 0.95</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-value" id="kpi-filtered">4.6× / 9.3×</div>
+            <div class="kpi-label">Filtered Vector Search (ArXiv)</div>
+            <div class="kpi-sub">Balanced filter mix at 16 GiB / 2 GiB RAM</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-value" id="kpi-olap">up to 3.0×</div>
+            <div class="kpi-label">SQL Analytical Scans &amp; Joins</div>
+            <div class="kpi-sub">Calico accelerates all PostgreSQL relations</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Interactive Benchmark Explorer -->
+    <section class="section" id="benchmarks">
+      <div class="container">
+        <div class="section-header">
+          <div>
+            <div class="section-kicker">Matched-Recall Benchmarks</div>
+            <h2>Performance Explorer</h2>
+            <p class="section-desc">
+              Single-client, pinned-CPU benchmarks comparing PostgreSQL 18.7 (<code>pgvector</code> 0.8.7 and <code>pgvectorfast</code>), Qdrant 1.20.1, and Chroma 1.5.9 using native client APIs. Hover any bar or point for exact QPS, Recall@10, latency, and <code>ef_search</code>.
+            </p>
+          </div>
+          <div class="control-row">
+            <div class="tab-group" role="group" aria-label="Display mode">
+              <button class="tab-btn active" type="button" data-view="chart">Chart</button>
+              <button class="tab-btn" type="button" data-view="table">Table</button>
+            </div>
+            <div class="tab-group" id="scale-toggle-wrap" role="group" aria-label="Y-axis scale">
+              <button class="tab-btn active" type="button" data-scale="linear">Linear</button>
+              <button class="tab-btn" type="button" data-scale="log">Log</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="tabs-bar">
+            <div class="tab-group" id="bench-tabs" role="tablist">
+              <button class="tab-btn active" type="button" role="tab" data-bench="hnsw_inmem">In-Memory HNSW (16 GiB)</button>
+              <button class="tab-btn" type="button" role="tab" data-bench="hnsw_oom">Larger-Than-Memory HNSW (2 GiB)</button>
+              <button class="tab-btn" type="button" role="tab" data-bench="filtered_16g">Filtered ArXiv (16 GiB)</button>
+              <button class="tab-btn" type="button" role="tab" data-bench="filtered_2g">Filtered ArXiv (2 GiB)</button>
+              <button class="tab-btn" type="button" role="tab" data-bench="ivfflat">IVFFlat Latency</button>
+              <button class="tab-btn" type="button" role="tab" data-bench="olap">SQL Scans &amp; Joins</button>
+            </div>
+          </div>
+
+          <div id="bench-chart-container" class="chart-stage"></div>
+          <div id="bench-table-container" class="table-wrap" style="display:none;"></div>
+          <div id="bench-legend" class="legend-row"></div>
+          <div id="bench-highlights" class="bench-highlights"></div>
+
+          <div class="bench-footer">
+            <span id="bench-footnote">Intel Core i9-13900K · Samsung 980 PRO NVMe · 1 pinned server CPU, 1 client CPU.</span>
+            <span>
+              <a id="bench-png-link" href="assets/hnsw_inmem.png" target="_blank" rel="noopener">Open PNG</a> ·
+              <a href="docs/benchmarks.html">Full Methodology &amp; Tables</a> ·
+              <a href="https://github.com/mitdbg/pgvectorfast/tree/master/bench/hnsw/results" target="_blank" rel="noopener">Raw JSON Results</a>
+            </span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- How It Works -->
+    <section class="section section-alt" id="architecture">
+      <div class="container">
+        <div class="section-header">
+          <div>
+            <div class="section-kicker">Architecture</div>
+            <h2>How It Works</h2>
+            <p class="section-desc">
+              pgvectorfast combines the <strong>Calico</strong> shared buffer pool with <strong>MorphCache</strong> adaptive vector and graph caching.
+            </p>
+          </div>
+        </div>
+
+        <div class="arch-stack">
+          <!-- Widget 1: Calico Buffer Pool -->
+          <div class="panel">
+            <div class="arch-card-head">
+              <div>
+                <h3>Calico Shared Buffer Pool</h3>
+                <p>Compare how HNSW graph traversal resolves pages in stock PostgreSQL versus Calico.</p>
+              </div>
+              <div class="tab-group" id="calico-mode-tabs" role="tablist">
+                <button class="tab-btn active" type="button" data-calico="calico">pgvectorfast (Calico)</button>
+                <button class="tab-btn" type="button" data-calico="stock">Stock PostgreSQL</button>
+              </div>
+            </div>
+
+            <div id="calico-diagram"></div>
+
+            <div class="pillar-grid">
+              <div class="pillar">
+                <h4>Array-Based Page Translation</h4>
+                <p>Replaces PostgreSQL's partitioned shared hash table and partition locks on hot paths with two-level direct array indexing and a per-backend relation prefix cache (~100% hit rate on HNSW indexes).</p>
+              </div>
+              <div class="pillar">
+                <h4>Lock-Free Optimistic Reads</h4>
+                <p>Encodes lock and version state in each 64-bit translation entry so HNSW traversal reads neighbor vectors speculatively without atomic pin/unpin traffic or content locks, falling back safely on concurrent writes.</p>
+              </div>
+              <div class="pillar">
+                <h4>Workload-Aware Group Prefetch</h4>
+                <p>Batches neighbor page lookups per HNSW hop to overlap CPU cache prefetches for resident pages with batched asynchronous reads via PostgreSQL AIO / <code>io_uring</code> for non-resident pages.</p>
+              </div>
+            </div>
+          </div>
+
+          <!-- Widget 2: MorphCache Adaptive Caching -->
+          <div class="panel">
+            <div class="arch-card-head">
+              <div>
+                <h3>MorphCache Adaptive Vector &amp; Graph Caching</h3>
+                <p>For high-dimensional HNSW search (<code>dim &gt;= 256</code>), MorphCache exploits workload skew—keeping important vectors at higher precision while compressing colder ones so more of the graph fits in RAM.</p>
+              </div>
+              <a class="btn btn-secondary" href="docs/morphcache.html">MorphCache Design Doc →</a>
+            </div>
+
+            <div class="mc-sim-layout">
+              <div class="slider-box">
+                <div class="slider-field">
+                  <label for="mc-ram-slider">Available RAM Budget <span id="mc-ram-val">2 GiB</span></label>
+                  <input id="mc-ram-slider" type="range" min="2" max="16" step="1" value="2">
+                </div>
+                <div class="slider-field">
+                  <label for="mc-skew-slider">Workload Access Skew <span id="mc-skew-val">High (Realistic)</span></label>
+                  <input id="mc-skew-slider" type="range" min="0" max="100" step="5" value="75">
+                </div>
+                <div class="mc-note">
+                  Adjust RAM and skew to visualize how MorphCache allocates precision: hot and hard-to-distinguish vectors retain higher precision while colder entries compress automatically to keep vectors and neighbor lists cached in RAM.
+                </div>
+              </div>
+
+              <div>
+                <div class="mc-metrics">
+                  <div class="mc-metric">
+                    <div class="v" id="mc-cov-val">91%</div>
+                    <div class="l">Working Set Cached in RAM</div>
+                  </div>
+                  <div class="mc-metric">
+                    <div class="v" id="mc-hp-val">22%</div>
+                    <div class="l">Hot Vectors at High Precision</div>
+                  </div>
+                  <div class="mc-metric">
+                    <div class="v" id="mc-io-val">~14×</div>
+                    <div class="l">Illustrative NVMe Read Drop</div>
+                  </div>
+                </div>
+                <div class="tile-grid" id="mc-tile-grid" aria-label="Adaptive vector precision cache grid"></div>
+                <div class="mc-legend">
+                  <span class="legend-item"><span class="legend-box" style="background:var(--accent)"></span>High precision (hot / borderline)</span>
+                  <span class="legend-item"><span class="legend-box" style="background:#f0b429"></span>Balanced precision (warm)</span>
+                  <span class="legend-item"><span class="legend-box" style="background:var(--pg-blue)"></span>Compact precision (cold)</span>
+                  <span class="legend-item"><span class="legend-box" style="background:var(--border-strong);opacity:0.45"></span>On NVMe (fetched on miss)</span>
+                </div>
+                <div class="mc-note">Conceptual illustration of adaptive memory allocation. Each query finishes with a single batched exact rerank of the top candidates to preserve Recall@10.</div>
+              </div>
+            </div>
+
+            <div class="pillar-grid">
+              <div class="pillar">
+                <h4>Adaptive-Precision Quantization</h4>
+                <p>Keeps frequently accessed or hard-to-distinguish vectors at higher precision while compressing colder vectors more aggressively, finishing each search with a single batched exact rerank.</p>
+              </div>
+              <div class="pillar">
+                <h4>Unified Vector &amp; Graph Caching</h4>
+                <p>Stores compact quantized vectors alongside compressed neighbor lists in a log-structured shared-memory cache so most graph hops resolve completely in RAM.</p>
+              </div>
+              <div class="pillar">
+                <h4>Automatic Memory Adaptation</h4>
+                <p>Continuously balances precision against cache coverage without manual tuning, while leaving low-dimensional (<code>&lt; 256d</code>) workloads untouched with zero extra physical RSS.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Installation & Quick Start -->
+    <section class="section" id="install">
+      <div class="container">
+        <div class="section-header">
+          <div>
+            <div class="section-kicker">Quick Start</div>
+            <h2>Install &amp; Activate</h2>
+            <p class="section-desc">
+              Available via Docker, signed Debian APT packages (<code>bookworm</code> &amp; <code>trixie</code>), PGXN, or source build on Linux x86-64 with PostgreSQL 18 or 19.
+            </p>
+          </div>
+        </div>
+
+        <div class="install-grid">
+          <div class="panel">
+            <div class="tabs-bar">
+              <div class="tab-group" id="install-tabs" role="tablist">
+                <button class="tab-btn active" type="button" data-install="docker">Docker</button>
+                <button class="tab-btn" type="button" data-install="apt">Debian APT</button>
+                <button class="tab-btn" type="button" data-install="pgxn">PGXN</button>
+                <button class="tab-btn" type="button" data-install="source">Source</button>
+              </div>
+            </div>
+
+            <div class="install-pane active" data-pane="docker">
+              <div class="code-block-wrap">
+                <button class="copy-btn" type="button" data-copy-target="code-docker">Copy</button>
+                <pre><code id="code-docker">docker run -d \
+  --name pgvectorfast \
+  -e POSTGRES_PASSWORD=mysecretpassword \
+  -p 5432:5432 \
+  zxjcarrot/pgvectorfast:pg18</code></pre>
+              </div>
+              <p class="install-note">PostgreSQL 18 image with <code>postgresql-18-dbgsym</code> and <code>shared_preload_libraries = 'vectorfast'</code> preconfigured.</p>
+            </div>
+
+            <div class="install-pane" data-pane="apt">
+              <div class="code-block-wrap">
+                <button class="copy-btn" type="button" data-copy-target="code-apt">Copy</button>
+                <pre><code id="code-apt">sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://mitdbg.github.io/pgvectorfast/pgvectorfast.asc | sudo tee /etc/apt/keyrings/pgvectorfast.asc >/dev/null
+echo "deb [signed-by=/etc/apt/keyrings/pgvectorfast.asc] https://mitdbg.github.io/pgvectorfast $(. /etc/os-release &amp;&amp; echo "$VERSION_CODENAME") main" | sudo tee /etc/apt/sources.list.d/pgvectorfast.list
+sudo apt-get update
+sudo apt-get install -y postgresql-18-pgvectorfast</code></pre>
+              </div>
+              <p class="install-note">Debian 12 (<code>bookworm</code>) &amp; 13 (<code>trixie</code>) amd64 with PGDG PostgreSQL 18. See <a href="docs/apt.html">APT Repository details</a> (on Ubuntu, use Docker or a non-LTO source build).</p>
+            </div>
+
+            <div class="install-pane" data-pane="pgxn">
+              <div class="code-block-wrap">
+                <button class="copy-btn" type="button" data-copy-target="code-pgxn">Copy</button>
+                <pre><code id="code-pgxn">sudo apt-get update
+sudo apt-get install -y pgxnclient build-essential libcapstone-dev \
+  postgresql-server-dev-18 postgresql-18-dbgsym
+sudo pgxn install pgvectorfast</code></pre>
+              </div>
+              <p class="install-note">Published on <a href="https://pgxn.org/dist/pgvectorfast" target="_blank" rel="noopener">PGXN</a>. Pass <code>--pg_config /path/to/pg_config</code> for custom PostgreSQL paths.</p>
+            </div>
+
+            <div class="install-pane" data-pane="source">
+              <div class="code-block-wrap">
+                <button class="copy-btn" type="button" data-copy-target="code-source">Copy</button>
+                <pre><code id="code-source">git clone https://github.com/mitdbg/pgvectorfast.git
+cd pgvectorfast
+make
+sudo make install</code></pre>
+              </div>
+              <p class="install-note">Requires Linux x86-64, PostgreSQL 18 or 19 headers + non-LTO symbols, and Capstone (auto-bootstrapped if absent).</p>
+            </div>
+          </div>
+
+          <div class="panel">
+            <h3 style="margin:0 0 6px;font-size:1.05rem;">Drop-In SQL</h3>
+            <p style="margin:0 0 12px;font-size:0.86rem;color:var(--text-secondary);">Preload <code>vectorfast</code> in <code>postgresql.conf</code>, run one command, and query with standard <code>pgvector</code> SQL.</p>
+            <div class="code-block-wrap">
+              <button class="copy-btn" type="button" data-copy-target="code-sql">Copy</button>
+              <pre><code id="code-sql">-- Activate pgvector, Calico, and MorphCache
+CREATE EXTENSION vectorfast;
+
+CREATE TABLE items (
+  id bigserial PRIMARY KEY,
+  embedding vector(1536)
+);
+CREATE INDEX ON items
+  USING hnsw (embedding vector_cosine_ops);
+
+SELECT id FROM items
+ORDER BY embedding &lt;=&gt; '[...]'
+LIMIT 10;</code></pre>
+            </div>
+            <p class="install-note">Check <code>SELECT calico.status();</code> → <code>calico</code>. MorphCache enables automatically for <code>dim &gt;= 256</code>.</p>
+          </div>
+        </div>
+
+        <div class="panel" style="margin-top:16px;">
+          <h3 style="margin:0 0 10px;font-size:1rem;">Configuration Parameters</h3>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr><th>Parameter</th><th>Context</th><th>Default</th><th>Description</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><code>calico.optimistic_reads</code></td><td>Session / User</td><td><code>on</code></td><td>Lock-free optimistic tuple reads during HNSW traversal (L2, IP, cosine).</td></tr>
+                <tr><td><code>hnsw.enable_prefetch</code></td><td>Session / User</td><td><code>on</code></td><td>Batched neighbor group prefetching (CPU prefetch + async <code>io_uring</code> reads).</td></tr>
+                <tr><td><code>hnsw.enable_morphcache</code></td><td>Session / User</td><td><code>on</code></td><td>Adaptive-precision shared-memory vector &amp; graph cache for <code>dim &gt;= 256</code> HNSW search.</td></tr>
+                <tr><td><code>hnsw.morph_cache_size</code></td><td>Postmaster</td><td><code>-1</code></td><td>Shared-memory budget (e.g. <code>'512MB'</code>, <code>'2GB'</code>; <code>-1</code> auto-sizes to ~20% of <code>shared_buffers</code>, <code>0</code> disables; 0 B RSS for <code>&lt; 256d</code>).</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Documentation & Research -->
+    <section class="section section-alt" id="research">
+      <div class="container">
+        <div class="section-header">
+          <div>
+            <div class="section-kicker">Documentation &amp; Research</div>
+            <h2>Docs &amp; Citation</h2>
+          </div>
+        </div>
+
+        <div class="doc-grid">
+          <a class="doc-card" href="docs/benchmarks.html">
+            <div>
+              <h3>Benchmarks &amp; Methodology</h3>
+              <p>Tables, calibration targets, cgroup RAM/swap limits, and reproduction instructions.</p>
+            </div>
+            <span class="doc-cta">Read Benchmarks →</span>
+          </a>
+          <a class="doc-card" href="docs/morphcache.html">
+            <div>
+              <h3>MorphCache Design Doc</h3>
+              <p>Architecture of MorphCache's unified shared-memory vector and neighbor cache.</p>
+            </div>
+            <span class="doc-cta">Read Design Doc →</span>
+          </a>
+          <a class="doc-card" href="docs/pgvector.html">
+            <div>
+              <h3>pgvector SQL Reference</h3>
+              <p>Vector types, distance operators, iterative scans, and index parameters.</p>
+            </div>
+            <span class="doc-cta">Read Reference →</span>
+          </a>
+          <a class="doc-card" href="docs/apt.html">
+            <div>
+              <h3>Signed APT Repository</h3>
+              <p>Debian <code>trixie</code> &amp; <code>bookworm</code> packages plus public GPG signing keys.</p>
+            </div>
+            <span class="doc-cta">View APT Repo →</span>
+          </a>
+        </div>
+
+        <div class="panel research-card">
+          <div class="research-info">
+            <div class="section-kicker">MIT Data Systems Group</div>
+            <h3>Calico Buffer Manager Paper (SIGMOD'26)</h3>
+            <p>
+              Developed at the <strong>MIT Data Systems Group (MIT DBG)</strong>, pgvectorfast builds on the Calico buffer pool published at <strong>SIGMOD'26</strong>:
+            </p>
+            <p style="margin-bottom:0;">
+              <strong><a href="https://dl.acm.org/doi/10.1145/3856356" target="_blank" rel="noopener">Making Array-Based Translation Practical for Modern, High-Performance Buffer Management</a></strong><br>
+              <span style="color:var(--text-muted);">Xinjing Zhou, Jinming Hu, Andrew Pavlo, and Michael Stonebraker · SIGMOD'26</span>
+            </p>
+            <div class="research-actions">
+              <a class="btn btn-secondary" href="https://dl.acm.org/doi/10.1145/3856356" target="_blank" rel="noopener">Read Paper (ACM DL)</a>
+              <a class="btn btn-secondary" href="https://github.com/mitdbg/pgvectorfast" target="_blank" rel="noopener">GitHub Repository</a>
+            </div>
+          </div>
+
+          <div class="code-block-wrap">
+            <button class="copy-btn" type="button" data-copy-target="code-bibtex">Copy BibTeX</button>
+            <pre><code id="code-bibtex">@article{zhou2026making,
+  title={Making array-based translation practical for modern, high-performance buffer management},
+  author={Zhou, Xinjing and Hu, Jinming and Pavlo, Andrew and Stonebraker, Michael},
+  journal={Proceedings of the ACM on Management of Data},
+  volume={4},
+  number={6},
+  pages={1--28},
+  year={2026},
+  doi={10.1145/3856356},
+  publisher={ACM, New York, NY, USA}
+}</code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div><strong>pgvectorfast</strong> · MIT Data Systems Group (MIT DBG) · PostgreSQL License</div>
+      <div class="footer-links">
+        <a href="https://github.com/mitdbg/pgvectorfast" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://hub.docker.com/r/zxjcarrot/pgvectorfast" target="_blank" rel="noopener">Docker Hub</a>
+        <a href="https://pgxn.org/dist/pgvectorfast" target="_blank" rel="noopener">PGXN</a>
+        <a href="docs/apt.html">APT Repository</a>
+        <a href="pgvectorfast.asc">GPG Key (.asc)</a>
+      </div>
+    </div>
+  </footer>
+
+  <div class="chart-tooltip" id="chart-tooltip" role="tooltip"></div>
+  <script src="app.js"></script>
 </body>
 </html>
