@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Benchmarks &amp; Methodology — pgvectorfast</title>
+  <meta name="description" content="Matched-recall HNSW, filtered ArXiv, IVFFlat, and PostgreSQL OLAP benchmark results.">
+  <link rel="icon" type="image/svg+xml" href="../favicon.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="../styles.css">
+  <script>
+    (function(){var t=localStorage.getItem('pgvf-theme');if(t==='dark'||(!t&&window.matchMedia('(prefers-color-scheme: dark)').matches))document.documentElement.setAttribute('data-theme','dark');})();
+  </script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a href="../index.html" class="brand">
+        <svg width="28" height="28" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+  <line x1="2.0" y1="10.8" x2="8.4" y2="10.8" stroke="#f58518" stroke-width="2.3" stroke-linecap="round"/>
+  <line x1="4.0" y1="15.6" x2="8.2" y2="15.6" stroke="#f58518" stroke-width="2.3" stroke-linecap="round"/>
+  <line x1="2.4" y1="20.4" x2="8.8" y2="20.4" stroke="#fb923c" stroke-width="2.0" stroke-linecap="round"/>
+  <path d="M11.6 10.6 C11.8 7.3 15.0 5.8 19.0 5.8 C23.4 5.8 25.8 8.5 25.8 12.6 L25.8 18.8 C25.8 20.6 27.0 21.3 28.4 20.2 L29.8 22.2 C27.4 24.4 23.2 24.0 22.3 20.5 L21.8 25.8 L16.2 25.8 L16.2 21.6 L12.8 21.6 C10.6 21.6 9.5 19.5 9.5 16.2 C9.5 13.0 10.3 11.4 11.6 10.6 Z" fill="#356c9c"/>
+  <path d="M13.5 13.0 L18.0 9.6 L22.0 11.8 M13.5 13.0 L13.4 18.0 L18.4 16.8 L22.0 11.8 M13.5 13.0 L18.4 16.8" stroke="#ffffff" stroke-opacity="0.72" stroke-width="1.05" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="18.0" y1="9.6" x2="22.0" y2="11.8" stroke="#fb923c" stroke-width="1.35" stroke-linecap="round"/>
+  <circle cx="13.5" cy="13.0" r="1.4" fill="#ffffff"/>
+  <circle cx="13.4" cy="18.0" r="1.25" fill="#bae6fd"/>
+  <circle cx="18.0" cy="9.6" r="1.35" fill="#bae6fd"/>
+  <circle cx="18.4" cy="16.8" r="1.3" fill="#bae6fd"/>
+  <circle cx="22.0" cy="11.8" r="1.85" fill="#f58518"/>
+  <circle cx="22.0" cy="11.8" r="0.75" fill="#ffffff"/>
+  <path d="M21.2 18.7 Q24.1 19.6 26.2 17.6" stroke="#f58518" stroke-width="1.75" stroke-linecap="round"/>
+</svg>
+        <span>pgvectorfast</span>
+        <span class="version-pill">v0.3.0</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="../index.html#benchmarks">Benchmarks</a>
+        <a href="../index.html#architecture">How It Works</a>
+        <a href="../index.html#install">Install</a>
+        <a href="benchmarks.html" class="active">Docs</a>
+        <a href="../index.html#research">Research</a>
+      </nav>
+      <div class="header-actions">
+        <a class="icon-btn" href="https://github.com/mitdbg/pgvectorfast" target="_blank" rel="noopener">GitHub</a>
+        <button class="icon-btn" id="theme-toggle" type="button" aria-label="Toggle color theme">Theme</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container docs-shell">
+    <aside class="docs-sidebar" aria-label="Documentation navigation">
+      <div class="docs-nav-title">Documentation</div>
+      <ul class="docs-nav-list">
+        <li><a href="../index.html">← Overview</a></li>
+        <li><a href="benchmarks.html" class="active">Benchmarks &amp; Methodology</a></li>
+<li><a href="morphcache.html" class="">MorphCache Design</a></li>
+<li><a href="pgvector.html" class="">pgvector SQL Reference</a></li>
+<li><a href="apt.html" class="">Debian APT Repository</a></li>
+      </ul>
+      <div class="docs-nav-title">On This Page</div>
+      <ul class="toc-list">
+        <li class="lvl-2"><a href="#hnsw-setup">HNSW setup</a></li>
+<li class="lvl-2"><a href="#hnsw-summary">HNSW summary</a></li>
+<li class="lvl-2"><a href="#search-calibration">Search calibration</a></li>
+<li class="lvl-2"><a href="#in-memory-hnsw-16-gib-ram">In-Memory HNSW (16 GiB RAM)</a></li>
+<li class="lvl-2"><a href="#larger-than-memory-hnsw-2-gib-ram">Larger-Than-Memory HNSW (2 GiB RAM)</a></li>
+<li class="lvl-2"><a href="#chroma-with-os-paging">Chroma with OS Paging</a></li>
+<li class="lvl-2"><a href="#ivfflat-vector-search-sharedbuffers-32-gb">IVFFlat Vector Search (shared_buffers = 32 GB)</a></li>
+<li class="lvl-2"><a href="#analytical-scans-joins-sharedbuffers-128-gb">Analytical Scans &amp; Joins (shared_buffers = 128 GB)</a></li>
+<li class="lvl-2"><a href="#filtered-vector-search-arxiv">Filtered Vector Search: ArXiv</a></li>
+      </ul>
+    </aside>
+    <article class="prose">
+      <h1 id="detailed-benchmark-results">Detailed Benchmark Results</h1>
+<p>The unfiltered HNSW comparison covers five datasets across low- and high-dimensional embeddings: SIFT10M (10M vectors, 128D), DEEP10M (10M vectors, 96D), DPR1M (1M vectors, 768D), Cohere1M (1M vectors, 1,024D), and DBpedia (975,000 vectors, 1,536D). The high-dimensional runs (DPR1M, Cohere1M, and DBpedia) use pgvectorfast with MorphCache enabled by default (<code>hnsw.enable_morphcache = on</code>). The SIFT10M and DEEP10M results use pgvectorfast 0.2.1 (MorphCache activates for <code>dim &gt;= 256</code> and leaves <code>&lt; 256D</code> workloads unaffected, with zero physical RSS overhead). All five compare upstream pgvector 0.8.7, Chroma 1.5.9, and Qdrant 1.20.1.</p>
+<p>The README figures use Chroma&#x27;s 16 GiB in-memory results and 2 GiB runs with 16 GiB of NVMe-backed swap. The other engines use the same RAM caps without swap.</p>
+<h2 id="hnsw-setup">HNSW setup</h2>
+<ul><li>Hardware: Intel Core i9-13900K, 62 GiB host RAM, Samsung 980 PRO NVMe.</li><li>Each service has one pinned server CPU, one client on a separate CPU, and one outstanding query. Both PostgreSQL variants use PostgreSQL 18.7.</li><li>Indexes use float32 vectors, <code>M=16</code>, and <code>ef_construction=64</code>, without on-disk quantization. SIFT10M and DEEP10M use L2 distance, DPR1M uses inner-product distance, and Cohere1M and DBpedia use cosine distance. The PostgreSQL variants share an identical heap/index snapshot; pgvectorfast enables MorphCache automatically in shared memory for <code>dim &gt;= 256</code> (<code>hnsw.enable_morphcache = on</code>, <code>hnsw.morph_cache_size = -1</code>, ~307 MiB under the 2 GiB cap). Chroma and Qdrant build their own float32 HNSW graphs from the same vectors.</li><li>Total service memory, including file cache, is limited to <strong>16 GiB</strong> in memory and <strong>2 GiB</strong> for the larger-than-memory runs. Chroma uses up to 16 GiB of NVMe-backed swap in its larger-than-memory results. PostgreSQL uses 14 GiB and 1536 MiB of shared buffers, respectively, plus <code>io_uring</code> and direct data I/O. Files from the preceding service are evicted from its cache before starting the next cgroup.</li><li>A fixed random permutation (NumPy seed <code>20261115</code>) sets the query order for each dataset. SIFT10M and DEEP10M use 4,000 calibration queries and 6,000 in-memory timing queries. DPR1M, Cohere1M, and DBpedia use 2,000 calibration queries and 3,000 in-memory timing queries. The first 1,000 of the in-memory timing queries are used under the 2 GiB cap. In-memory runs warm up with the first half of the calibration queries (<code>2,000</code> for SIFT10M/DEEP10M, <code>1,000</code> for DPR1M/Cohere1M/DBpedia); 2 GiB larger-than-memory runs on DPR1M, Cohere1M, and DBpedia warm up with all <code>5,000</code> dataset queries across every engine (<code>2,000</code> for SIFT10M/DEEP10M). The smallest <code>ef_search</code> that reaches the dataset&#x27;s calibration target is selected. The targets are 0.9336 for SIFT10M, 0.8712 for DEEP10M, and 0.95 for DPR1M, Cohere1M, and DBpedia. The tables report actual timed-query recall.</li><li>Each run executes three repeats; the first repeat is discarded as warmup, and results report the mean of the two warm repeats (chart error bars show their range). Latency includes the native client API call: prepared binary psycopg queries for PostgreSQL, gRPC for Qdrant, and HTTP for Chroma. QPS is <code>1000 / mean_latency_ms</code>; recall checks and result hashing are outside the timer. Index builds are paused during timings.</li><li>Larger-than-memory results require physical NVMe reads during the timed queries. The raw results include cgroup memory and I/O counters and Calico mapping checks.</li></ul>
+<p>See the <a href="https://github.com/mitdbg/pgvectorfast/blob/master/bench/hnsw/README.md">runner and reproduction instructions</a> and <a href="https://github.com/mitdbg/pgvectorfast/blob/master/bench/hnsw/results">raw results</a> for calibration trials, all timing repeats, image identities, and environment details.</p>
+<h2 id="hnsw-summary">HNSW summary</h2>
+<ul><li>At 16 GiB RAM, pgvectorfast delivers <strong>5.34×</strong> the throughput of upstream pgvector on SIFT10M, <strong>5.90×</strong> on DEEP10M, <strong>4.64×</strong> on DPR1M, <strong>4.76×</strong> on Cohere1M, and <strong>6.07×</strong> on DBpedia.</li><li>At 2 GiB RAM, pgvectorfast delivers <strong>5.67×</strong> the throughput of upstream pgvector on SIFT10M, <strong>5.90×</strong> on DEEP10M, <strong>226.1×</strong> on DPR1M, <strong>393.9×</strong> on Cohere1M, and <strong>217.8×</strong> on DBpedia.</li></ul>
+<h2 id="search-calibration">Search calibration</h2>
+<table><thead><tr><th>Dataset</th><th>System</th><th>ef_search</th><th>Calibration Recall@10</th></tr></thead><tbody><tr><td>SIFT10M</td><td>pgvector</td><td>40</td><td>0.93388</td></tr><tr><td>SIFT10M</td><td>pgvectorfast</td><td>40</td><td>0.93388</td></tr><tr><td>SIFT10M</td><td>Chroma</td><td>61</td><td>0.93415</td></tr><tr><td>SIFT10M</td><td>Qdrant</td><td>35</td><td>0.93458</td></tr><tr><td>DEEP10M</td><td>pgvector</td><td>39</td><td>0.87320</td></tr><tr><td>DEEP10M</td><td>pgvectorfast</td><td>39</td><td>0.87315</td></tr><tr><td>DEEP10M</td><td>Chroma</td><td>59</td><td>0.87275</td></tr><tr><td>DEEP10M</td><td>Qdrant</td><td>34</td><td>0.87262</td></tr><tr><td>DPR1M</td><td>pgvector</td><td>275</td><td>0.95015</td></tr><tr><td>DPR1M</td><td>pgvectorfast</td><td>264</td><td>0.95030</td></tr><tr><td>DPR1M</td><td>Chroma</td><td>461</td><td>0.95000</td></tr><tr><td>DPR1M</td><td>Qdrant</td><td>109</td><td>0.95025</td></tr><tr><td>Cohere1M</td><td>pgvector</td><td>94</td><td>0.95000</td></tr><tr><td>Cohere1M</td><td>pgvectorfast</td><td>84</td><td>0.95020</td></tr><tr><td>Cohere1M</td><td>Chroma</td><td>132</td><td>0.95035</td></tr><tr><td>Cohere1M</td><td>Qdrant</td><td>75</td><td>0.95025</td></tr><tr><td>DBpedia</td><td>pgvector</td><td>76</td><td>0.95010</td></tr><tr><td>DBpedia</td><td>pgvectorfast</td><td>74</td><td>0.95020</td></tr><tr><td>DBpedia</td><td>Chroma</td><td>119</td><td>0.95070</td></tr><tr><td>DBpedia</td><td>Qdrant</td><td>52</td><td>0.95050</td></tr></tbody></table>
+<h2 id="in-memory-hnsw-16-gib-ram">In-Memory HNSW (16 GiB RAM)</h2>
+<table><thead><tr><th>Dataset</th><th>System</th><th>ef_search</th><th>Recall@10</th><th>QPS</th><th>Mean (ms)</th><th>P95 (ms)</th></tr></thead><tbody><tr><td>SIFT10M</td><td>pgvector</td><td>40</td><td>0.9334</td><td>927.7</td><td>1.078</td><td>1.458</td></tr><tr><td>SIFT10M</td><td>pgvectorfast</td><td>40</td><td>0.9334</td><td>4,951.7</td><td>0.202</td><td>0.248</td></tr><tr><td>SIFT10M</td><td>Chroma</td><td>61</td><td>0.9335</td><td>854.2</td><td>1.171</td><td>1.291</td></tr><tr><td>SIFT10M</td><td>Qdrant</td><td>35</td><td>0.9335</td><td>1,673.5</td><td>0.598</td><td>0.673</td></tr><tr><td>DEEP10M</td><td>pgvector</td><td>39</td><td>0.8655</td><td>835.0</td><td>1.198</td><td>1.560</td></tr><tr><td>DEEP10M</td><td>pgvectorfast</td><td>39</td><td>0.8656</td><td>4,928.6</td><td>0.203</td><td>0.245</td></tr><tr><td>DEEP10M</td><td>Chroma</td><td>59</td><td>0.8664</td><td>850.5</td><td>1.176</td><td>1.290</td></tr><tr><td>DEEP10M</td><td>Qdrant</td><td>34</td><td>0.8673</td><td>1,652.2</td><td>0.605</td><td>0.676</td></tr><tr><td>DPR1M</td><td>pgvector</td><td>275</td><td>0.9521</td><td>365.7</td><td>2.735</td><td>4.196</td></tr><tr><td>DPR1M</td><td>pgvectorfast</td><td>264</td><td>0.9536</td><td>1,695.1</td><td>0.590</td><td>0.812</td></tr><tr><td>DPR1M</td><td>Chroma</td><td>461</td><td>0.9553</td><td>594.3</td><td>1.683</td><td>2.170</td></tr><tr><td>DPR1M</td><td>Qdrant</td><td>109</td><td>0.9536</td><td>1,471.4</td><td>0.680</td><td>0.886</td></tr><tr><td>Cohere1M</td><td>pgvector</td><td>94</td><td>0.9519</td><td>538.5</td><td>1.857</td><td>2.454</td></tr><tr><td>Cohere1M</td><td>pgvectorfast</td><td>84</td><td>0.9529</td><td>2,562.9</td><td>0.391</td><td>0.569</td></tr><tr><td>Cohere1M</td><td>Chroma</td><td>132</td><td>0.9535</td><td>716.3</td><td>1.396</td><td>1.633</td></tr><tr><td>Cohere1M</td><td>Qdrant</td><td>75</td><td>0.9521</td><td>1,138.0</td><td>0.879</td><td>1.060</td></tr><tr><td>DBpedia</td><td>pgvector</td><td>76</td><td>0.9461</td><td>444.0</td><td>2.253</td><td>3.103</td></tr><tr><td>DBpedia</td><td>pgvectorfast</td><td>74</td><td>0.9504</td><td>2,695.0</td><td>0.372</td><td>0.511</td></tr><tr><td>DBpedia</td><td>Chroma</td><td>119</td><td>0.9469</td><td>418.2</td><td>2.391</td><td>2.853</td></tr><tr><td>DBpedia</td><td>Qdrant</td><td>52</td><td>0.9477</td><td>810.4</td><td>1.234</td><td>1.475</td></tr></tbody></table>
+<h2 id="larger-than-memory-hnsw-2-gib-ram">Larger-Than-Memory HNSW (2 GiB RAM)</h2>
+<table><thead><tr><th>Dataset</th><th>System</th><th>ef_search</th><th>Recall@10</th><th>QPS</th><th>Mean (ms)</th><th>P95 (ms)</th></tr></thead><tbody><tr><td>SIFT10M</td><td>pgvector</td><td>40</td><td>0.9356</td><td>11.4</td><td>87.852</td><td>129.208</td></tr><tr><td>SIFT10M</td><td>pgvectorfast</td><td>40</td><td>0.9355</td><td>64.5</td><td>15.496</td><td>19.934</td></tr><tr><td>SIFT10M</td><td>Chroma</td><td>61</td><td>0.9339</td><td>14.1</td><td>70.712</td><td>110.369</td></tr><tr><td>SIFT10M</td><td>Qdrant</td><td>35</td><td>0.9372</td><td>21.4</td><td>46.755</td><td>75.079</td></tr><tr><td>DEEP10M</td><td>pgvector</td><td>39</td><td>0.8753</td><td>10.4</td><td>96.417</td><td>127.437</td></tr><tr><td>DEEP10M</td><td>pgvectorfast</td><td>39</td><td>0.8753</td><td>61.2</td><td>16.335</td><td>19.973</td></tr><tr><td>DEEP10M</td><td>Chroma</td><td>59</td><td>0.8749</td><td>13.6</td><td>73.486</td><td>95.977</td></tr><tr><td>DEEP10M</td><td>Qdrant</td><td>34</td><td>0.8779</td><td>17.9</td><td>55.976</td><td>74.427</td></tr><tr><td>DPR1M</td><td>pgvector</td><td>275</td><td>0.9506</td><td>7.1</td><td>140.859</td><td>274.104</td></tr><tr><td>DPR1M</td><td>pgvectorfast</td><td>264</td><td>0.9524</td><td>1,605.0</td><td>0.635</td><td>0.949</td></tr><tr><td>DPR1M</td><td>Chroma</td><td>461</td><td>0.9491</td><td>12.8</td><td>78.252</td><td>162.427</td></tr><tr><td>DPR1M</td><td>Qdrant</td><td>109</td><td>0.9534</td><td>31.9</td><td>31.349</td><td>62.387</td></tr><tr><td>Cohere1M</td><td>pgvector</td><td>94</td><td>0.9525</td><td>5.9</td><td>169.685</td><td>268.375</td></tr><tr><td>Cohere1M</td><td>pgvectorfast</td><td>84</td><td>0.9495</td><td>2,321.6</td><td>0.451</td><td>0.737</td></tr><tr><td>Cohere1M</td><td>Chroma</td><td>132</td><td>0.9552</td><td>6.4</td><td>155.043</td><td>237.180</td></tr><tr><td>Cohere1M</td><td>Qdrant</td><td>75</td><td>0.9523</td><td>9.0</td><td>111.306</td><td>167.712</td></tr><tr><td>DBpedia</td><td>pgvector</td><td>76</td><td>0.9449</td><td>7.0</td><td>141.873</td><td>211.159</td></tr><tr><td>DBpedia</td><td>pgvectorfast</td><td>74</td><td>0.9506</td><td>1,535.4</td><td>0.711</td><td>1.574</td></tr><tr><td>DBpedia</td><td>Chroma</td><td>119</td><td>0.9469</td><td>5.1</td><td>196.668</td><td>293.839</td></tr><tr><td>DBpedia</td><td>Qdrant</td><td>52</td><td>0.9442</td><td>7.9</td><td>126.642</td><td>180.031</td></tr></tbody></table>
+<h2 id="chroma-with-os-paging">Chroma with OS Paging</h2>
+<p>The 2 GiB Chroma runs used a 16 GiB NVMe-backed swap allowance. The table shows swap in use after the third repeat and physical reads across all timed repeats.</p>
+<table><thead><tr><th>Dataset</th><th>Swap in use (GiB)</th><th>Timed physical reads (GiB)</th></tr></thead><tbody><tr><td>SIFT10M</td><td>7.22</td><td>10.15</td></tr><tr><td>DEEP10M</td><td>6.00</td><td>10.45</td></tr><tr><td>DPR1M</td><td>2.12</td><td>12.35</td></tr><tr><td>Cohere1M</td><td>2.74</td><td>31.49</td></tr><tr><td>DBpedia</td><td>4.56</td><td>46.77</td></tr></tbody></table>
+<p><a href="https://github.com/mitdbg/pgvectorfast/blob/master/bench/hnsw/results/chroma-paging">Raw paging results and environment</a> include actual cgroup limits, swap usage, page-fault counts, I/O counters, and all three repeats. See the <a href="https://github.com/mitdbg/pgvectorfast/blob/master/bench/hnsw/README.md#run">paging command</a> to reproduce the run.</p>
+<h2 id="ivfflat-vector-search-sharedbuffers-32-gb">IVFFlat Vector Search (<code>shared_buffers = 32 GB</code>)</h2>
+<p>Even without HNSW-specific optimistic read or graph prefetch paths, replacing PostgreSQL&#x27;s shared buffer lookup hash table reduces query latency for IVFFlat scans:</p>
+<table><thead><tr><th>Dataset</th><th>Dimensions</th><th>Recall</th><th>Stock <code>pgvector</code> Median (ms)</th><th><code>pgvectorfast</code> Median (ms)</th><th>Latency Reduction</th></tr></thead><tbody><tr><td><code>DBPedia OpenAI-1M</code></td><td>1536</td><td><code>Recall@3 = 0.91</code></td><td>8.62</td><td><strong>6.27</strong></td><td><strong>-27.3%</strong></td></tr><tr><td><code>GIST1M</code></td><td>960</td><td><code>Recall@3 = 0.87</code></td><td>18.63</td><td><strong>15.37</strong></td><td><strong>-17.5%</strong></td></tr></tbody></table>
+<h2 id="analytical-scans-joins-sharedbuffers-128-gb">Analytical Scans &amp; Joins (<code>shared_buffers = 128 GB</code>)</h2>
+<p>Because <code>CALL calico.activate()</code> upgrades PostgreSQL&#x27;s shared buffer pool for all relations in the instance, standard SQL analytical queries also benefit across row widths from <code>128 B</code> to <code>6144 B</code> (<code>1.03x</code>–<code>1.17x</code> at <code>128 B</code>, scaling up to <code>2.99x</code> at <code>6144 B</code>):</p>
+<table><thead><tr><th>PostgreSQL Operator</th><th>Speedup vs. Stock PostgreSQL (<code>6144 B</code> Rows)</th></tr></thead><tbody><tr><td>Sequential Scan</td><td><strong>2.99x</strong></td></tr><tr><td>Hash Join</td><td><strong>2.34x</strong></td></tr><tr><td>Merge Join</td><td><strong>1.88x</strong></td></tr><tr><td>Nested Loop Join</td><td><strong>1.78x</strong></td></tr><tr><td>Indexed Nested Loop Join</td><td><strong>1.52x</strong></td></tr></tbody></table>
+<h2 id="filtered-vector-search-arxiv">Filtered Vector Search: ArXiv</h2>
+<p>On ArXiv&#x27;s balanced mix of filters, optimized pgvectorfast delivers <strong>4.63x</strong> the throughput at <strong>16 GiB RAM</strong> and <strong>9.29x</strong> at <strong>2 GiB RAM</strong>. Balanced Recall@10 differs by less than 0.04 percentage points at either RAM budget, and both builds return the same number of results for each query.</p>
+<p>The figures compare upstream pgvector 0.8.7 with the optimized <code>perf/filtered-fast-paths</code> build of pgvectorfast (<code>42993e12</code>) on PostgreSQL 18.7. ArXiv contains 2,138,591 384-dimensional vectors with cosine distance and category, submitter, and update-date filters. The workload uses the published query predicates and filtered ground truth.</p>
+<p>Both implementations query the same physical HNSW graph and heap, with metadata indexes available to PostgreSQL. The planner chooses the access path for each query. HNSW uses iterative relaxed-order scans, retrieving up to 50 filtered candidates and sorting them to return the nearest 10. Search budgets are selected on separate calibration queries to reach at least 95% mean recall in each filter type; the tables below report the actual held-out recall and result completeness.</p>
+<p>Each engine has one pinned server CPU, a separate client CPU, and one outstanding query. The memory limits are 16 GiB and 2 GiB RAM. Every case allows an additional 16 GiB of NVMe-backed swap. Limits include file cache. The 16 GiB runs prewarm the benchmark relations. The 2 GiB runs use 1536 MiB shared buffers and are checked for physical NVMe reads during timing.</p>
+<p>Results are medians of three repeats. Each larger-memory repeat has 300 held-out queries per filter type; each 2 GiB repeat uses a fixed subset of 100 per type. The same queries and order are used for both implementations. The balanced mix gives each filter type equal query counts. QPS includes client API latency.</p>
+<table><thead><tr><th>Dataset</th><th>RAM</th><th>Filter</th><th>pgvector QPS</th><th>pgvectorfast QPS</th><th>Speedup</th><th>Recall@10 (stock / fast)</th><th>Full top-10 (%) (stock / fast)</th></tr></thead><tbody><tr><td>arxiv</td><td>16 GiB</td><td>Category</td><td>6.16</td><td>28.70</td><td>4.66x</td><td>0.9333 / 0.9330</td><td>99.7 / 99.7</td></tr><tr><td>arxiv</td><td>16 GiB</td><td>Date range</td><td>145.66</td><td>648.48</td><td>4.45x</td><td>0.9783 / 0.9783</td><td>100.0 / 100.0</td></tr><tr><td>arxiv</td><td>16 GiB</td><td>Submitter</td><td>2689.59</td><td>3420.99</td><td>1.27x</td><td>1.0000 / 1.0000</td><td>100.0 / 100.0</td></tr><tr><td>arxiv</td><td>16 GiB</td><td>Balanced mix</td><td>17.68</td><td>81.81</td><td>4.63x</td><td>0.9706 / 0.9704</td><td>99.9 / 99.9</td></tr><tr><td>arxiv</td><td>2 GiB</td><td>Category</td><td>0.08</td><td>0.75</td><td>9.26x</td><td>0.9280 / 0.9270</td><td>99.0 / 99.0</td></tr><tr><td>arxiv</td><td>2 GiB</td><td>Date range</td><td>1.87</td><td>20.19</td><td>10.82x</td><td>0.9670 / 0.9670</td><td>100.0 / 100.0</td></tr><tr><td>arxiv</td><td>2 GiB</td><td>Submitter</td><td>153.93</td><td>210.29</td><td>1.37x</td><td>1.0000 / 1.0000</td><td>100.0 / 100.0</td></tr><tr><td>arxiv</td><td>2 GiB</td><td>Balanced mix</td><td>0.23</td><td>2.15</td><td>9.29x</td><td>0.9650 / 0.9647</td><td>99.7 / 99.7</td></tr></tbody></table>
+<p>A full top-10 means the query returned all ten requested neighbors. Recall is measured against the exact top ten neighbors satisfying the predicate. Speedup varies with filter type and PostgreSQL&#x27;s chosen execution plan. Both implementations chose the same plans: all date-range queries used HNSW, all submitter queries used the metadata B-tree, and category queries mixed HNSW with the metadata GIN index. HNSW handled 153 of 300 category queries in the 16 GiB sample and 58 of 100 in the 2 GiB sample.</p>
+<p>Neither implementation read data from disk during the prewarmed 16 GiB timings. Across the three 2 GiB repeats, pgvector read 193.23 GiB and pgvectorfast read 198.58 GiB from storage. Neither run had an OOM event. The shared search settings were <code>hnsw.ef_search = 200</code> and <code>hnsw.max_scan_tuples = 200000</code>.</p>
+<p><a href="https://github.com/mitdbg/pgvectorfast/blob/master/bench/filtered/README.md">Runner and reproduction instructions</a> · <a href="https://github.com/mitdbg/pgvectorfast/blob/master/bench/figure_data.json">Per-repeat QPS used in the figures</a></p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div><strong>pgvectorfast v0.3.0</strong> · MIT Data Systems Group (MIT DBG) · PostgreSQL License</div>
+      <div class="footer-links">
+        <a href="../index.html">Home</a>
+        <a href="https://github.com/mitdbg/pgvectorfast" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://hub.docker.com/r/zxjcarrot/pgvectorfast" target="_blank" rel="noopener">Docker Hub</a>
+        <a href="https://pgxn.org/dist/pgvectorfast" target="_blank" rel="noopener">PGXN</a>
+        <a href="apt.html">APT Repo</a>
+      </div>
+    </div>
+  </footer>
+  <script>
+    document.getElementById('theme-toggle').addEventListener('click', function() {
+      var dark = document.documentElement.getAttribute('data-theme') === 'dark';
+      document.documentElement.setAttribute('data-theme', dark ? 'light' : 'dark');
+      localStorage.setItem('pgvf-theme', dark ? 'light' : 'dark');
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,800 @@
+{
+  "version": "0.3.0",
+  "summary": {
+    "inmem_min_vs_pgvector": 4.6,
+    "inmem_max_vs_pgvector": 6.1,
+    "inmem_max_dataset": "DBpedia",
+    "inmem_max_vs_qdrant": 3.3,
+    "oom_max_vs_pgvector": 393.5,
+    "oom_max_dataset": "Cohere1M",
+    "oom_max_vs_qdrant": 258.0,
+    "filtered_16g_speedup": 4.63,
+    "filtered_2g_speedup": 9.29,
+    "olap_max_speedup": 2.99
+  },
+  "hnsw": {
+    "datasets": [
+      {
+        "id": "sift10m",
+        "label": "SIFT10M",
+        "count": 10000000,
+        "dimensions": 128,
+        "distance": "l2",
+        "target_recall": 0.9336
+      },
+      {
+        "id": "deep10m",
+        "label": "DEEP10M",
+        "count": 10000000,
+        "dimensions": 96,
+        "distance": "l2",
+        "target_recall": 0.8712
+      },
+      {
+        "id": "dpr1m",
+        "label": "DPR1M",
+        "count": 1000000,
+        "dimensions": 768,
+        "distance": "ip",
+        "target_recall": 0.95
+      },
+      {
+        "id": "cohere1m",
+        "label": "Cohere1M",
+        "count": 1000000,
+        "dimensions": 1024,
+        "distance": "cosine",
+        "target_recall": 0.95
+      },
+      {
+        "id": "dbpedia",
+        "label": "DBpedia",
+        "count": 975000,
+        "dimensions": 1536,
+        "distance": "cosine",
+        "target_recall": 0.95
+      }
+    ],
+    "inmem": [
+      {
+        "dataset": "sift10m",
+        "store": "pgvector",
+        "store_label": "pgvector",
+        "ef_search": 40,
+        "recall_at_10": 0.9334,
+        "qps": 927.7,
+        "qps_min": 927.0,
+        "qps_max": 928.3,
+        "mean_ms": 1.078,
+        "p95_ms": 1.458,
+        "timed_read_gib": 0.0
+      },
+      {
+        "dataset": "sift10m",
+        "store": "pgvectorfast",
+        "store_label": "pgvectorfast",
+        "ef_search": 40,
+        "recall_at_10": 0.9334,
+        "qps": 4951.7,
+        "qps_min": 4933.1,
+        "qps_max": 4970.3,
+        "mean_ms": 0.202,
+        "p95_ms": 0.248,
+        "timed_read_gib": 0.0
+      },
+      {
+        "dataset": "sift10m",
+        "store": "chroma",
+        "store_label": "Chroma",
+        "ef_search": 61,
+        "recall_at_10": 0.9335,
+        "qps": 854.2,
+        "qps_min": 853.3,
+        "qps_max": 855.1,
+        "mean_ms": 1.171,
+        "p95_ms": 1.291,
+        "timed_read_gib": 0.0
+      },
+      {
+        "dataset": "sift10m",
+        "store": "qdrant",
+        "store_label": "Qdrant",
+        "ef_search": 35,
+        "recall_at_10": 0.9335,
+        "qps": 1673.5,
+        "qps_min": 1660.1,
+        "qps_max": 1686.8,
+        "mean_ms": 0.598,
+        "p95_ms": 0.673,
+        "timed_read_gib": 0.0
+      },
+      {
+        "dataset": "deep10m",
+        "store": "pgvector",
+        "store_label": "pgvector",
+        "ef_search": 39,
+        "recall_at_10": 0.8655,
+        "qps": 835.0,
+        "qps_min": 820.5,
+        "qps_max": 849.5,
+        "mean_ms": 1.198,
+        "p95_ms": 1.56,
+        "timed_read_gib": 0.0
+      },
+      {
+        "dataset": "deep10m",
+        "store": "pgvectorfast",
+        "store_label": "pgvectorfast",
+        "ef_search": 39,
+        "recall_at_10": 0.8656,
+        "qps": 4928.6,
+        "qps_min": 4913.3,
+        "qps_max": 4944.0,
+        "mean_ms": 0.203,
+        "p95_ms": 0.245,
+        "timed_read_gib": 0.0
+      },
+      {
+        "dataset": "deep10m",
+        "store": "chroma",
+        "store_label": "Chroma",
+        "ef_search": 59,
+        "recall_at_10": 0.8664,
+        "qps": 850.5,
+        "qps_min": 843.0,
+        "qps_max": 858.1,
+        "mean_ms": 1.176,
+        "p95_ms": 1.29,
+        "timed_read_gib": 0.0
+      },
+      {
+        "dataset": "deep10m",
+        "store": "qdrant",
+        "store_label": "Qdrant",
+        "ef_search": 34,
+        "recall_at_10": 0.8673,
+        "qps": 1652.2,
+        "qps_min": 1630.3,
+        "qps_max": 1674.0,
+        "mean_ms": 0.605,
+        "p95_ms": 0.676,
+        "timed_read_gib": 0.0
+      },
+      {
+        "dataset": "dpr1m",
+        "store": "pgvector",
+        "store_label": "pgvector",
+        "ef_search": 275,
+        "recall_at_10": 0.9521,
+        "qps": 365.7,
+        "qps_min": 365.3,
+        "qps_max": 366.1,
+        "mean_ms": 2.735,
+        "p95_ms": 4.196,
+        "timed_read_gib": 0.16
+      },
+      {
+        "dataset": "dpr1m",
+        "store": "pgvectorfast",
+        "store_label": "pgvectorfast",
+        "ef_search": 264,
+        "recall_at_10": 0.9536,
+        "qps": 1695.1,
+        "qps_min": 1650.3,
+        "qps_max": 1739.9,
+        "mean_ms": 0.59,
+        "p95_ms": 0.812,
+        "timed_read_gib": 0.16
+      },
+      {
+        "dataset": "dpr1m",
+        "store": "chroma",
+        "store_label": "Chroma",
+        "ef_search": 461,
+        "recall_at_10": 0.9553,
+        "qps": 594.3,
+        "qps_min": 588.9,
+        "qps_max": 599.8,
+        "mean_ms": 1.683,
+        "p95_ms": 2.17,
+        "timed_read_gib": 0.0
+      },
+      {
+        "dataset": "dpr1m",
+        "store": "qdrant",
+        "store_label": "Qdrant",
+        "ef_search": 109,
+        "recall_at_10": 0.9536,
+        "qps": 1471.4,
+        "qps_min": 1471.0,
+        "qps_max": 1471.8,
+        "mean_ms": 0.68,
+        "p95_ms": 0.886,
+        "timed_read_gib": 0.0
+      },
+      {
+        "dataset": "cohere1m",
+        "store": "pgvector",
+        "store_label": "pgvector",
+        "ef_search": 94,
+        "recall_at_10": 0.9519,
+        "qps": 538.5,
+        "qps_min": 538.1,
+        "qps_max": 538.9,
+        "mean_ms": 1.857,
+        "p95_ms": 2.454,
+        "timed_read_gib": 0.21
+      },
+      {
+        "dataset": "cohere1m",
+        "store": "pgvectorfast",
+        "store_label": "pgvectorfast",
+        "ef_search": 84,
+        "recall_at_10": 0.9529,
+        "qps": 2562.9,
+        "qps_min": 2457.4,
+        "qps_max": 2668.4,
+        "mean_ms": 0.391,
+        "p95_ms": 0.569,
+        "timed_read_gib": 0.21
+      },
+      {
+        "dataset": "cohere1m",
+        "store": "chroma",
+        "store_label": "Chroma",
+        "ef_search": 132,
+        "recall_at_10": 0.9535,
+        "qps": 716.3,
+        "qps_min": 713.7,
+        "qps_max": 718.9,
+        "mean_ms": 1.396,
+        "p95_ms": 1.633,
+        "timed_read_gib": 0.0
+      },
+      {
+        "dataset": "cohere1m",
+        "store": "qdrant",
+        "store_label": "Qdrant",
+        "ef_search": 75,
+        "recall_at_10": 0.9521,
+        "qps": 1138.0,
+        "qps_min": 1135.8,
+        "qps_max": 1140.1,
+        "mean_ms": 0.879,
+        "p95_ms": 1.06,
+        "timed_read_gib": 0.0
+      },
+      {
+        "dataset": "dbpedia",
+        "store": "pgvector",
+        "store_label": "pgvector",
+        "ef_search": 76,
+        "recall_at_10": 0.9461,
+        "qps": 444.0,
+        "qps_min": 439.0,
+        "qps_max": 449.0,
+        "mean_ms": 2.253,
+        "p95_ms": 3.103,
+        "timed_read_gib": 0.22
+      },
+      {
+        "dataset": "dbpedia",
+        "store": "pgvectorfast",
+        "store_label": "pgvectorfast",
+        "ef_search": 74,
+        "recall_at_10": 0.9504,
+        "qps": 2695.0,
+        "qps_min": 2584.2,
+        "qps_max": 2805.9,
+        "mean_ms": 0.372,
+        "p95_ms": 0.511,
+        "timed_read_gib": 0.22
+      },
+      {
+        "dataset": "dbpedia",
+        "store": "chroma",
+        "store_label": "Chroma",
+        "ef_search": 119,
+        "recall_at_10": 0.9469,
+        "qps": 418.2,
+        "qps_min": 413.9,
+        "qps_max": 422.6,
+        "mean_ms": 2.391,
+        "p95_ms": 2.853,
+        "timed_read_gib": 0.0
+      },
+      {
+        "dataset": "dbpedia",
+        "store": "qdrant",
+        "store_label": "Qdrant",
+        "ef_search": 52,
+        "recall_at_10": 0.9477,
+        "qps": 810.4,
+        "qps_min": 808.9,
+        "qps_max": 812.0,
+        "mean_ms": 1.234,
+        "p95_ms": 1.475,
+        "timed_read_gib": 0.0
+      }
+    ],
+    "oom": [
+      {
+        "dataset": "sift10m",
+        "store": "pgvector",
+        "store_label": "pgvector",
+        "ef_search": 40,
+        "recall_at_10": 0.9356,
+        "qps": 11.4,
+        "qps_min": 11.4,
+        "qps_max": 11.4,
+        "mean_ms": 87.852,
+        "p95_ms": 129.208,
+        "timed_read_gib": 16.66
+      },
+      {
+        "dataset": "sift10m",
+        "store": "pgvectorfast",
+        "store_label": "pgvectorfast",
+        "ef_search": 40,
+        "recall_at_10": 0.9355,
+        "qps": 64.5,
+        "qps_min": 64.1,
+        "qps_max": 65.0,
+        "mean_ms": 15.496,
+        "p95_ms": 19.934,
+        "timed_read_gib": 16.97
+      },
+      {
+        "dataset": "sift10m",
+        "store": "chroma",
+        "store_label": "Chroma",
+        "ef_search": 61,
+        "recall_at_10": 0.9339,
+        "qps": 14.1,
+        "qps_min": 14.1,
+        "qps_max": 14.2,
+        "mean_ms": 70.712,
+        "p95_ms": 110.369,
+        "timed_read_gib": 10.15
+      },
+      {
+        "dataset": "sift10m",
+        "store": "qdrant",
+        "store_label": "Qdrant",
+        "ef_search": 35,
+        "recall_at_10": 0.9372,
+        "qps": 21.4,
+        "qps_min": 20.9,
+        "qps_max": 21.8,
+        "mean_ms": 46.755,
+        "p95_ms": 75.079,
+        "timed_read_gib": 7.22
+      },
+      {
+        "dataset": "deep10m",
+        "store": "pgvector",
+        "store_label": "pgvector",
+        "ef_search": 39,
+        "recall_at_10": 0.8753,
+        "qps": 10.4,
+        "qps_min": 10.4,
+        "qps_max": 10.4,
+        "mean_ms": 96.417,
+        "p95_ms": 127.437,
+        "timed_read_gib": 18.4
+      },
+      {
+        "dataset": "deep10m",
+        "store": "pgvectorfast",
+        "store_label": "pgvectorfast",
+        "ef_search": 39,
+        "recall_at_10": 0.8753,
+        "qps": 61.2,
+        "qps_min": 61.1,
+        "qps_max": 61.4,
+        "mean_ms": 16.335,
+        "p95_ms": 19.973,
+        "timed_read_gib": 18.62
+      },
+      {
+        "dataset": "deep10m",
+        "store": "chroma",
+        "store_label": "Chroma",
+        "ef_search": 59,
+        "recall_at_10": 0.8749,
+        "qps": 13.6,
+        "qps_min": 13.6,
+        "qps_max": 13.6,
+        "mean_ms": 73.486,
+        "p95_ms": 95.977,
+        "timed_read_gib": 10.45
+      },
+      {
+        "dataset": "deep10m",
+        "store": "qdrant",
+        "store_label": "Qdrant",
+        "ef_search": 34,
+        "recall_at_10": 0.8779,
+        "qps": 17.9,
+        "qps_min": 17.8,
+        "qps_max": 18.0,
+        "mean_ms": 55.976,
+        "p95_ms": 74.427,
+        "timed_read_gib": 8.73
+      },
+      {
+        "dataset": "dpr1m",
+        "store": "pgvector",
+        "store_label": "pgvector",
+        "ef_search": 275,
+        "recall_at_10": 0.9506,
+        "qps": 7.1,
+        "qps_min": 7.1,
+        "qps_max": 7.1,
+        "mean_ms": 140.859,
+        "p95_ms": 274.104,
+        "timed_read_gib": 22.71
+      },
+      {
+        "dataset": "dpr1m",
+        "store": "pgvectorfast",
+        "store_label": "pgvectorfast",
+        "ef_search": 264,
+        "recall_at_10": 0.9524,
+        "qps": 1605.0,
+        "qps_min": 1387.6,
+        "qps_max": 1822.5,
+        "mean_ms": 0.635,
+        "p95_ms": 0.949,
+        "timed_read_gib": 0.53
+      },
+      {
+        "dataset": "dpr1m",
+        "store": "chroma",
+        "store_label": "Chroma",
+        "ef_search": 461,
+        "recall_at_10": 0.9491,
+        "qps": 12.8,
+        "qps_min": 12.2,
+        "qps_max": 13.4,
+        "mean_ms": 78.252,
+        "p95_ms": 162.427,
+        "timed_read_gib": 12.35
+      },
+      {
+        "dataset": "dpr1m",
+        "store": "qdrant",
+        "store_label": "Qdrant",
+        "ef_search": 109,
+        "recall_at_10": 0.9534,
+        "qps": 31.9,
+        "qps_min": 31.4,
+        "qps_max": 32.4,
+        "mean_ms": 31.349,
+        "p95_ms": 62.387,
+        "timed_read_gib": 3.91
+      },
+      {
+        "dataset": "cohere1m",
+        "store": "pgvector",
+        "store_label": "pgvector",
+        "ef_search": 94,
+        "recall_at_10": 0.9525,
+        "qps": 5.9,
+        "qps_min": 5.9,
+        "qps_max": 5.9,
+        "mean_ms": 169.685,
+        "p95_ms": 268.375,
+        "timed_read_gib": 27.65
+      },
+      {
+        "dataset": "cohere1m",
+        "store": "pgvectorfast",
+        "store_label": "pgvectorfast",
+        "ef_search": 84,
+        "recall_at_10": 0.9495,
+        "qps": 2321.6,
+        "qps_min": 1826.8,
+        "qps_max": 2816.3,
+        "mean_ms": 0.451,
+        "p95_ms": 0.737,
+        "timed_read_gib": 0.53
+      },
+      {
+        "dataset": "cohere1m",
+        "store": "chroma",
+        "store_label": "Chroma",
+        "ef_search": 132,
+        "recall_at_10": 0.9552,
+        "qps": 6.4,
+        "qps_min": 6.4,
+        "qps_max": 6.5,
+        "mean_ms": 155.043,
+        "p95_ms": 237.18,
+        "timed_read_gib": 31.49
+      },
+      {
+        "dataset": "cohere1m",
+        "store": "qdrant",
+        "store_label": "Qdrant",
+        "ef_search": 75,
+        "recall_at_10": 0.9523,
+        "qps": 9.0,
+        "qps_min": 9.0,
+        "qps_max": 9.0,
+        "mean_ms": 111.306,
+        "p95_ms": 167.712,
+        "timed_read_gib": 15.66
+      },
+      {
+        "dataset": "dbpedia",
+        "store": "pgvector",
+        "store_label": "pgvector",
+        "ef_search": 76,
+        "recall_at_10": 0.9449,
+        "qps": 7.0,
+        "qps_min": 7.0,
+        "qps_max": 7.1,
+        "mean_ms": 141.873,
+        "p95_ms": 211.159,
+        "timed_read_gib": 23.25
+      },
+      {
+        "dataset": "dbpedia",
+        "store": "pgvectorfast",
+        "store_label": "pgvectorfast",
+        "ef_search": 74,
+        "recall_at_10": 0.9506,
+        "qps": 1535.4,
+        "qps_min": 1089.1,
+        "qps_max": 1981.7,
+        "mean_ms": 0.711,
+        "p95_ms": 1.574,
+        "timed_read_gib": 0.59
+      },
+      {
+        "dataset": "dbpedia",
+        "store": "chroma",
+        "store_label": "Chroma",
+        "ef_search": 119,
+        "recall_at_10": 0.9469,
+        "qps": 5.1,
+        "qps_min": 5.1,
+        "qps_max": 5.1,
+        "mean_ms": 196.668,
+        "p95_ms": 293.839,
+        "timed_read_gib": 46.77
+      },
+      {
+        "dataset": "dbpedia",
+        "store": "qdrant",
+        "store_label": "Qdrant",
+        "ef_search": 52,
+        "recall_at_10": 0.9442,
+        "qps": 7.9,
+        "qps_min": 7.9,
+        "qps_max": 7.9,
+        "mean_ms": 126.642,
+        "p95_ms": 180.031,
+        "timed_read_gib": 19.09
+      }
+    ]
+  },
+  "filtered_arxiv": [
+    {
+      "ram_gib": 16,
+      "groups": [
+        {
+          "filter": "Category",
+          "pgvector_qps": 6.16,
+          "pgvector_min": 5.99,
+          "pgvector_max": 6.18,
+          "pgvectorfast_qps": 28.7,
+          "pgvectorfast_min": 28.52,
+          "pgvectorfast_max": 29.07,
+          "speedup": 4.66,
+          "recall_stock": "0.9333",
+          "recall_fast": "0.9330"
+        },
+        {
+          "filter": "Date range",
+          "pgvector_qps": 145.66,
+          "pgvector_min": 139.55,
+          "pgvector_max": 146.96,
+          "pgvectorfast_qps": 648.48,
+          "pgvectorfast_min": 647.48,
+          "pgvectorfast_max": 649.41,
+          "speedup": 4.45,
+          "recall_stock": "0.9783",
+          "recall_fast": "0.9783"
+        },
+        {
+          "filter": "Submitter",
+          "pgvector_qps": 2689.59,
+          "pgvector_min": 2409.14,
+          "pgvector_max": 2712.95,
+          "pgvectorfast_qps": 3420.99,
+          "pgvectorfast_min": 3096.73,
+          "pgvectorfast_max": 3425.03,
+          "speedup": 1.27,
+          "recall_stock": "1.0000",
+          "recall_fast": "1.0000"
+        },
+        {
+          "filter": "Balanced mix",
+          "pgvector_qps": 17.68,
+          "pgvector_min": 17.18,
+          "pgvector_max": 17.75,
+          "pgvectorfast_qps": 81.81,
+          "pgvectorfast_min": 81.29,
+          "pgvectorfast_max": 82.72,
+          "speedup": 4.63,
+          "recall_stock": "0.9706",
+          "recall_fast": "0.9704"
+        }
+      ]
+    },
+    {
+      "ram_gib": 2,
+      "groups": [
+        {
+          "filter": "Category",
+          "pgvector_qps": 0.08,
+          "pgvector_min": 0.08,
+          "pgvector_max": 0.09,
+          "pgvectorfast_qps": 0.75,
+          "pgvectorfast_min": 0.75,
+          "pgvectorfast_max": 0.75,
+          "speedup": 9.26,
+          "recall_stock": "0.9280",
+          "recall_fast": "0.9270"
+        },
+        {
+          "filter": "Date range",
+          "pgvector_qps": 1.87,
+          "pgvector_min": 1.79,
+          "pgvector_max": 2.15,
+          "pgvectorfast_qps": 20.19,
+          "pgvectorfast_min": 20.05,
+          "pgvectorfast_max": 20.28,
+          "speedup": 10.82,
+          "recall_stock": "0.9670",
+          "recall_fast": "0.9670"
+        },
+        {
+          "filter": "Submitter",
+          "pgvector_qps": 153.93,
+          "pgvector_min": 143.69,
+          "pgvector_max": 157.9,
+          "pgvectorfast_qps": 210.29,
+          "pgvectorfast_min": 207.85,
+          "pgvectorfast_max": 211.43,
+          "speedup": 1.37,
+          "recall_stock": "1.0000",
+          "recall_fast": "1.0000"
+        },
+        {
+          "filter": "Balanced mix",
+          "pgvector_qps": 0.23,
+          "pgvector_min": 0.23,
+          "pgvector_max": 0.27,
+          "pgvectorfast_qps": 2.15,
+          "pgvectorfast_min": 2.15,
+          "pgvectorfast_max": 2.16,
+          "speedup": 9.29,
+          "recall_stock": "0.9650",
+          "recall_fast": "0.9647"
+        }
+      ]
+    }
+  ],
+  "ivfflat": {
+    "shared_buffers_gb": 32,
+    "datasets": [
+      {
+        "name": "DBPedia OpenAI-1M",
+        "dimensions": 1536,
+        "recall_at_3": 0.91,
+        "pgvector_median_ms": 8.62,
+        "pgvectorfast_median_ms": 6.27
+      },
+      {
+        "name": "GIST1M",
+        "dimensions": 960,
+        "recall_at_3": 0.87,
+        "pgvector_median_ms": 18.63,
+        "pgvectorfast_median_ms": 15.37
+      }
+    ]
+  },
+  "analytical": {
+    "shared_buffers_gb": 128,
+    "row_sizes_bytes": [
+      128,
+      256,
+      512,
+      1024,
+      1524,
+      2048,
+      4096,
+      6144
+    ],
+    "series": [
+      {
+        "label": "Sequential Scan",
+        "source": "seqscan_results/seqscan_comparison_summary.csv",
+        "join_mode": null,
+        "speedups": [
+          1.168,
+          1.276,
+          1.336,
+          1.478,
+          1.633,
+          1.843,
+          2.652,
+          2.988
+        ]
+      },
+      {
+        "label": "Hash Join",
+        "source": "hashjoin_results/hashjoin_comparison_summary.csv",
+        "join_mode": null,
+        "speedups": [
+          1.027,
+          1.033,
+          1.11,
+          1.162,
+          1.243,
+          1.351,
+          2.139,
+          2.341
+        ]
+      },
+      {
+        "label": "Merge Join",
+        "source": "mergejoin_results/mergejoin_comparison_summary.csv",
+        "join_mode": null,
+        "speedups": [
+          1.055,
+          1.128,
+          1.163,
+          1.224,
+          1.263,
+          1.364,
+          1.683,
+          1.883
+        ]
+      },
+      {
+        "label": "Nested Loop Join",
+        "source": "nestedloop_results/nestedloop_comparison_summary.csv",
+        "join_mode": "noindex",
+        "speedups": [
+          1.057,
+          1.113,
+          1.181,
+          1.318,
+          1.48,
+          1.445,
+          1.755,
+          1.779
+        ]
+      },
+      {
+        "label": "Indexed Nested Loop",
+        "source": "nestedloop_results/nestedloop_comparison_summary.csv",
+        "join_mode": "indexed",
+        "speedups": [
+          1.051,
+          1.062,
+          1.095,
+          1.134,
+          1.134,
+          1.185,
+          1.437,
+          1.52
+        ]
+      }
+    ]
+  }
+}

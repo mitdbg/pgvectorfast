@@ -1,8 +1,8 @@
 {
 	"name": "pgvectorfast",
-	"abstract": "High-performance drop-in enhancement for pgvector with the Calico shared buffer pool",
-	"description": "pgvectorfast installs as a drop-in enhancement for pgvector on unmodified PostgreSQL 18 and 19 (Linux x86-64). It preserves SQL and on-disk compatibility for vector, halfvec, bit, and sparsevec types as well as HNSW and IVFFlat indexes, while adding the Calico array-based shared buffer pool, optimistic lock-free HNSW reads, and batched group prefetching.",
-	"version": "0.2.2",
+	"abstract": "High-performance drop-in enhancement for pgvector with the Calico buffer pool and MorphCache",
+	"description": "pgvectorfast installs as a drop-in enhancement for pgvector on unmodified PostgreSQL 18 and 19 (Linux x86-64). It preserves SQL and on-disk compatibility for vector, halfvec, bit, and sparsevec types as well as HNSW and IVFFlat indexes, while adding the Calico array-based shared buffer pool, optimistic lock-free HNSW reads, batched group prefetching, and MorphCache adaptive-precision vector and graph caching for high-dimensional HNSW search.",
+	"version": "0.3.0",
 	"maintainer": [
 		"Xinjing Zhou <zxjcarrot@gmail.com>"
 	],
@@ -21,26 +21,28 @@
 		"calico": {
 			"file": "sql/calico--0.2.sql",
 			"docfile": "README.md",
-			"version": "0.2.2",
+			"version": "0.3.0",
 			"abstract": "Calico array-based shared buffer pool extension for PostgreSQL"
 		},
 		"vectorfast": {
-			"file": "sql/vectorfast--0.2.2.sql",
+			"file": "sql/vectorfast--0.3.0.sql",
 			"docfile": "README.md",
-			"version": "0.2.2",
-			"abstract": "Enable pgvector and the Calico buffer pool with one command"
+			"version": "0.3.0",
+			"abstract": "Enable pgvector, the Calico buffer pool, and MorphCache with one command"
 		}
 	},
 	"no_index": {
 		"directory": [
 			"apt",
+			"bench",
 			"examples",
 			"packaging",
-			"test"
+			"test",
+			"website"
 		]
 	},
 	"resources": {
-		"homepage": "https://github.com/mitdbg/pgvectorfast",
+		"homepage": "https://mitdbg.github.io/pgvectorfast/",
 		"bugtracker": {
 			"web": "https://github.com/mitdbg/pgvectorfast/issues"
 		},

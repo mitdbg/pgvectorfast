@@ -1,0 +1,58 @@
+name: pages
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'website/**'
+      - 'assets/**'
+      - 'README.md'
+      - 'BENCHMARKS.md'
+      - 'MORPHCACHE.md'
+      - 'PGVECTOR.md'
+      - 'META.json'
+      - 'bench/figure_data.json'
+      - 'bench/hnsw/results/**'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish-website:
+    concurrency:
+      group: publish-apt-gh-pages
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build static website
+        run: python3 website/build.py
+      - name: Checkout gh-pages
+        run: |
+          set -euo pipefail
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
+            git fetch origin gh-pages
+            git worktree add --track -B gh-pages site-repo origin/gh-pages
+          else
+            empty_tree=$(git hash-object -t tree /dev/null)
+            init_commit=$(git commit-tree "$empty_tree" -m "Initialize gh-pages")
+            git worktree add -b gh-pages site-repo "$init_commit"
+          fi
+      - name: Sync website files while preserving APT repository
+        run: |
+          set -euo pipefail
+          rm -rf site-repo/assets site-repo/data site-repo/docs
+          cp -r website/index.html website/styles.css website/app.js website/favicon.svg website/assets website/data website/docs site-repo/
+          touch site-repo/.nojekyll
+          cd site-repo
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No website changes to publish"
+            exit 0
+          fi
+          git commit -m "Publish project website for ${GITHUB_SHA}"
+          git push origin gh-pages

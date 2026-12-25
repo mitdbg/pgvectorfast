@@ -53,7 +53,7 @@ jobs:
             ver="${GITHUB_REF_NAME#v}"
           else
             meta_ver=$(sed -nE 's/^[[:blank:]]*"version"[[:blank:]]*:[[:blank:]]*"([^"]+)".*/\1/p' META.json | head -n 1)
-            base=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null | sed 's/^v//' || echo "${meta_ver:-0.2.2}")
+            base=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null | sed 's/^v//' || echo "${meta_ver:-0.3.0}")
             rev=$(git rev-list --count "v${base}..HEAD" 2>/dev/null || echo '0')
             if [ "$rev" -gt 0 ]; then
               ver="${base}.${rev}"
@@ -214,16 +214,9 @@ jobs:
               "apt-repo/dists/${codename}/Release"
           done
 
-          printf '%s\n' \
-            '<!doctype html>' \
-            '<html lang="en">' \
-            '<head><meta charset="utf-8"><title>pgvectorfast APT Repository</title></head>' \
-            '<body>' \
-            '<h1>pgvectorfast APT Repository</h1>' \
-            '<p>Debian (trixie, bookworm) x86-64 packages for <a href="https://github.com/mitdbg/pgvectorfast">pgvectorfast</a>.</p>' \
-            '<p>Public signing key: <a href="pgvectorfast.asc">pgvectorfast.asc</a> / <a href="pgvectorfast.gpg">pgvectorfast.gpg</a></p>' \
-            '</body>' \
-            '</html>' > apt-repo/index.html
+          python3 website/build.py
+          rm -rf apt-repo/assets apt-repo/data apt-repo/docs
+          cp -r website/index.html website/styles.css website/app.js website/favicon.svg website/assets website/data website/docs apt-repo/
           touch apt-repo/.nojekyll
       - name: Verify signed APT repository with trixie apt
         run: |

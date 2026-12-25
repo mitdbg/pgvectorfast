@@ -32,6 +32,8 @@
  */
 #include "postgres.h"
 #include "calico_internal.h"
+#include "hnswdistfilter.h"
+#include "hnswmorphcache.h"
 #include "common/hashfn.h"
 #include "miscadmin.h"
 #include "storage/ipc.h"
@@ -807,6 +809,8 @@ calico_writer_begin(BufferDesc *buf)
             uint64 old = calico_load_entry(entry);
             Assert(old & CALICO_VALID);
             Assert(!(old & CALICO_LOCKED));
+            if (buf->tag.forkNum == MAIN_FORKNUM)
+                HnswDistFilterBlkGenBegin(buf->tag.dbOid, buf->tag.relNumber, buf->tag.blockNum);
             calico_store_entry(entry, next_word(old, buf->buf_id,
                                                 CALICO_VALID | CALICO_LOCKED |
                                                 (old & CALICO_UNREADY)));
@@ -832,6 +836,8 @@ calico_writer_end(BufferDesc *buf)
                 CALICO_VALID : (CALICO_VALID | CALICO_UNREADY);
             pg_write_barrier();
             calico_store_entry(entry, next_word(old, buf->buf_id, flags));
+            if (buf->tag.forkNum == MAIN_FORKNUM)
+                HnswDistFilterBlkGenEnd(buf->tag.dbOid, buf->tag.relNumber, buf->tag.blockNum);
         }
     }
 }
@@ -1083,6 +1089,59 @@ calico_pool_statistics(PG_FUNCTION_ARGS)
         writer_locked, no_optimistic, mismatches, PG_VERSION,
         calico_optimistic_element_fallbacks, calico_optimistic_neighbor_fallbacks);
     calico_append_activation_statistics(&json);
+    appendStringInfo(&json,
+        ",\"dist_filter\":{\"scope\":\"current_backend\",\"buckets\":%u,"
+        "\"queries\":" UINT64_FORMAT ",\"candidates\":" UINT64_FORMAT
+        ",\"cache_hits\":" UINT64_FORMAT ",\"pruned_b3\":" UINT64_FORMAT
+        ",\"pruned_b2\":" UINT64_FORMAT ",\"pruned_lo2\":" UINT64_FORMAT
+        ",\"strong_accept\":" UINT64_FORMAT ",\"full_verified\":" UINT64_FORMAT "}",
+        hnsw_dist_filter_buckets,
+        hnsw_dist_filter_stats.queries,
+        hnsw_dist_filter_stats.candidates,
+        hnsw_dist_filter_stats.cache_hits,
+        hnsw_dist_filter_stats.pruned_b3,
+        hnsw_dist_filter_stats.pruned_b2,
+        hnsw_dist_filter_stats.pruned_lo2,
+        hnsw_dist_filter_stats.strong_accept,
+        hnsw_dist_filter_stats.full_verified);
+    appendStringInfo(&json,
+        ",\"morphcache\":{\"scope\":\"current_backend\",\"enabled\":%s,"
+        "\"dir_sets\":%u,\"ring_cap\":" UINT64_FORMAT ",\"ewma_hit_pct\":%.2f,"
+        "\"ewma_adj_hit_pct\":%.2f,\"target_tier\":%u,"
+        "\"avg_adj_bytes\":%u,"
+        "\"queries\":" UINT64_FORMAT ",\"code_probes\":" UINT64_FORMAT
+        ",\"code_hits\":" UINT64_FORMAT ",\"adj_probes\":" UINT64_FORMAT
+        ",\"adj_hits\":" UINT64_FORMAT ",\"trav_misses\":" UINT64_FORMAT
+        ",\"pivot_verified\":" UINT64_FORMAT ",\"rerank_verified\":" UINT64_FORMAT
+        ",\"l2_evals\":" UINT64_FORMAT ",\"l2_promotions\":" UINT64_FORMAT
+        ",\"subbit_evals\":" UINT64_FORMAT ",\"tier_promotions\":" UINT64_FORMAT
+        ",\"rescues\":" UINT64_FORMAT ",\"rescue_bytes\":" UINT64_FORMAT
+        ",\"demotions\":" UINT64_FORMAT ",\"dir_evictions\":" UINT64_FORMAT
+        ",\"zero_reencode_reuses\":" UINT64_FORMAT "}",
+        hnsw_enable_morphcache ? "true" : "false",
+        hnsw_morphcache_ctrl ? hnsw_morphcache_ctrl->dir_sets : 0U,
+        hnsw_morphcache_ctrl ? hnsw_morphcache_ctrl->ring_cap : UINT64CONST(0),
+        hnsw_morphcache_ctrl ? (100.0 * (double) pg_atomic_read_u32(&hnsw_morphcache_ctrl->ewma_code_hit_q16) / 65536.0) : 0.0,
+        hnsw_morphcache_ctrl ? (100.0 * (double) pg_atomic_read_u32(&hnsw_morphcache_ctrl->ewma_adj_hit_q16) / 65536.0) : 0.0,
+        hnsw_morphcache_ctrl ? pg_atomic_read_u32(&hnsw_morphcache_ctrl->target_tier) : 0U,
+        hnsw_morphcache_ctrl ? pg_atomic_read_u32(&hnsw_morphcache_ctrl->avg_adj_bytes) : 0U,
+        hnsw_morphcache_stats.queries,
+        hnsw_morphcache_stats.code_probes,
+        hnsw_morphcache_stats.code_hits,
+        hnsw_morphcache_stats.adj_probes,
+        hnsw_morphcache_stats.adj_hits,
+        hnsw_morphcache_stats.trav_misses,
+        hnsw_morphcache_stats.pivot_verified,
+        hnsw_morphcache_stats.rerank_verified,
+        hnsw_morphcache_stats.l2_evals,
+        hnsw_morphcache_stats.l2_promotions,
+        hnsw_morphcache_stats.subbit_evals,
+        hnsw_morphcache_stats.tier_promotions,
+        hnsw_morphcache_stats.rescues,
+        hnsw_morphcache_stats.rescue_bytes,
+        hnsw_morphcache_stats.demotions,
+        hnsw_morphcache_stats.dir_evictions,
+        hnsw_morphcache_stats.zero_reencode_reuses);
     appendStringInfoChar(&json, '}');
     PG_RETURN_DATUM(DirectFunctionCall1(jsonb_in, CStringGetDatum(json.data)));
 }

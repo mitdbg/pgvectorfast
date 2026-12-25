@@ -2,7 +2,7 @@
 set -euo pipefail
 
 PG_MAJOR="${PG_MAJOR:-18}"
-PGVECTORFAST_VERSION="${PGVECTORFAST_VERSION:-0.2.2}"
+PGVECTORFAST_VERSION="${PGVECTORFAST_VERSION:-0.3.0}"
 PG_CONFIG="${PG_CONFIG:-/usr/lib/postgresql/${PG_MAJOR}/bin/pg_config}"
 OUTDIR="${OUTDIR:-$(pwd)/dist}"
 
@@ -34,7 +34,7 @@ make -C "${SRC_COPY}" PG_CONFIG="${PG_CONFIG}" DESTDIR="${STAGE_DIR}" install
 DOC_DIR="${STAGE_DIR}/usr/share/doc/${PKG_NAME}"
 mkdir -p "${DOC_DIR}" "${STAGE_DIR}/DEBIAN" "${SHLIBS_WORK}/debian" "${OUTDIR}"
 cp "${ROOT_DIR}/packaging/apt/copyright" "${DOC_DIR}/copyright"
-cp "${ROOT_DIR}/README.md" "${ROOT_DIR}/BENCHMARKS.md" "${ROOT_DIR}/PGVECTOR.md" "${DOC_DIR}/"
+cp "${ROOT_DIR}/README.md" "${ROOT_DIR}/BENCHMARKS.md" "${ROOT_DIR}/PGVECTOR.md" "${ROOT_DIR}/MORPHCACHE.md" "${DOC_DIR}/"
 cp -r "${ROOT_DIR}/examples" "${DOC_DIR}/"
 
 # Compute exact runtime shlib dependencies (e.g. libcapstone4 on bookworm/ubuntu,
@@ -73,10 +73,11 @@ Depends: ${DEPS}
 Conflicts: postgresql-${PG_MAJOR}-pgvector
 Replaces: postgresql-${PG_MAJOR}-pgvector
 Provides: postgresql-${PG_MAJOR}-pgvector
-Description: Fast pgvector + Calico shared buffer pool extension for PostgreSQL ${PG_MAJOR}
+Description: Fast pgvector + Calico buffer pool + MorphCache extension for PostgreSQL ${PG_MAJOR}
  Drop-in replacement for pgvector providing the vector, halfvec, sparsevec,
  and bit types alongside the Calico array-based shared buffer pool manager,
- optimistic lock-free HNSW reads, and batched group prefetching.
+ optimistic lock-free HNSW reads, batched group prefetching, and MorphCache
+ adaptive-precision vector and graph caching for high-dimensional HNSW search.
 EOF
 
 DEB_PATH="${OUTDIR}/${PKG_NAME}_${PKG_VER}_${ARCH}.deb"

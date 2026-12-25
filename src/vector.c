@@ -1032,6 +1032,56 @@ vector_norm(PG_FUNCTION_ARGS)
 /*
  * Normalize a vector with the L2 norm
  */
+#if defined(VECTOR_NATIVE_AVX_FMA) || defined(USE_DISPATCH)
+#if !defined(VECTOR_NATIVE_AVX_FMA)
+static pg_noinline VECTOR_TARGET_AVX_FMA bool
+#else
+static inline bool
+#endif
+VectorL2NormalizeAvxFma(int dim, const float *ax, float *rx)
+{
+	__m256d		s0 = _mm256_setzero_pd();
+	__m256d		s1 = _mm256_setzero_pd();
+	double		tmp[4];
+	double		norm = 0.0;
+	int			i = 0;
+
+	for (; i + 8 <= dim; i += 8)
+	{
+		__m256d		d0 = _mm256_cvtps_pd(_mm_loadu_ps(ax + i));
+		__m256d		d1 = _mm256_cvtps_pd(_mm_loadu_ps(ax + i + 4));
+
+		s0 = _mm256_fmadd_pd(d0, d0, s0);
+		s1 = _mm256_fmadd_pd(d1, d1, s1);
+	}
+	_mm256_storeu_pd(tmp, _mm256_add_pd(s0, s1));
+	norm = tmp[0] + tmp[1] + tmp[2] + tmp[3];
+	for (; i < dim; i++)
+		norm += (double) ax[i] * (double) ax[i];
+
+	norm = sqrt(norm);
+	if (norm > 0)
+	{
+		__m256d		vnorm = _mm256_set1_pd(norm);
+
+		if (unlikely(norm < 1e-30 || !isfinite(norm)))
+			return false;
+
+		for (i = 0; i + 8 <= dim; i += 8)
+		{
+			__m128		f0 = _mm256_cvtpd_ps(_mm256_div_pd(_mm256_cvtps_pd(_mm_loadu_ps(ax + i)), vnorm));
+			__m128		f1 = _mm256_cvtpd_ps(_mm256_div_pd(_mm256_cvtps_pd(_mm_loadu_ps(ax + i + 4)), vnorm));
+
+			_mm_storeu_ps(rx + i, f0);
+			_mm_storeu_ps(rx + i + 4, f1);
+		}
+		for (; i < dim; i++)
+			rx[i] = (float) ((double) ax[i] / norm);
+	}
+	return true;
+}
+#endif
+
 FUNCTION_PREFIX PG_FUNCTION_INFO_V1(l2_normalize);
 Datum
 l2_normalize(PG_FUNCTION_ARGS)
@@ -1044,6 +1094,15 @@ l2_normalize(PG_FUNCTION_ARGS)
 
 	result = InitVector(a->dim);
 	rx = result->x;
+
+#if defined(VECTOR_NATIVE_AVX_FMA) || defined(USE_DISPATCH)
+	if (
+#if !defined(VECTOR_NATIVE_AVX_FMA)
+		likely(vector_has_avx_fma) &&
+#endif
+		likely(VectorL2NormalizeAvxFma(a->dim, ax, rx)))
+		PG_RETURN_POINTER(result);
+#endif
 
 	/* Auto-vectorized */
 	for (int i = 0; i < a->dim; i++)

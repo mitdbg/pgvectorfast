@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Debian APT Repository — pgvectorfast</title>
+  <meta name="description" content="Signed Debian trixie and bookworm x86-64 APT packages for pgvectorfast.">
+  <link rel="icon" type="image/svg+xml" href="../favicon.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="../styles.css">
+  <script>
+    (function(){var t=localStorage.getItem('pgvf-theme');if(t==='dark'||(!t&&window.matchMedia('(prefers-color-scheme: dark)').matches))document.documentElement.setAttribute('data-theme','dark');})();
+  </script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a href="../index.html" class="brand">
+        <svg width="28" height="28" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+  <line x1="2.0" y1="10.8" x2="8.4" y2="10.8" stroke="#f58518" stroke-width="2.3" stroke-linecap="round"/>
+  <line x1="4.0" y1="15.6" x2="8.2" y2="15.6" stroke="#f58518" stroke-width="2.3" stroke-linecap="round"/>
+  <line x1="2.4" y1="20.4" x2="8.8" y2="20.4" stroke="#fb923c" stroke-width="2.0" stroke-linecap="round"/>
+  <path d="M11.6 10.6 C11.8 7.3 15.0 5.8 19.0 5.8 C23.4 5.8 25.8 8.5 25.8 12.6 L25.8 18.8 C25.8 20.6 27.0 21.3 28.4 20.2 L29.8 22.2 C27.4 24.4 23.2 24.0 22.3 20.5 L21.8 25.8 L16.2 25.8 L16.2 21.6 L12.8 21.6 C10.6 21.6 9.5 19.5 9.5 16.2 C9.5 13.0 10.3 11.4 11.6 10.6 Z" fill="#356c9c"/>
+  <path d="M13.5 13.0 L18.0 9.6 L22.0 11.8 M13.5 13.0 L13.4 18.0 L18.4 16.8 L22.0 11.8 M13.5 13.0 L18.4 16.8" stroke="#ffffff" stroke-opacity="0.72" stroke-width="1.05" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="18.0" y1="9.6" x2="22.0" y2="11.8" stroke="#fb923c" stroke-width="1.35" stroke-linecap="round"/>
+  <circle cx="13.5" cy="13.0" r="1.4" fill="#ffffff"/>
+  <circle cx="13.4" cy="18.0" r="1.25" fill="#bae6fd"/>
+  <circle cx="18.0" cy="9.6" r="1.35" fill="#bae6fd"/>
+  <circle cx="18.4" cy="16.8" r="1.3" fill="#bae6fd"/>
+  <circle cx="22.0" cy="11.8" r="1.85" fill="#f58518"/>
+  <circle cx="22.0" cy="11.8" r="0.75" fill="#ffffff"/>
+  <path d="M21.2 18.7 Q24.1 19.6 26.2 17.6" stroke="#f58518" stroke-width="1.75" stroke-linecap="round"/>
+</svg>
+        <span>pgvectorfast</span>
+        <span class="version-pill">v0.3.0</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="../index.html#benchmarks">Benchmarks</a>
+        <a href="../index.html#architecture">How It Works</a>
+        <a href="../index.html#install">Install</a>
+        <a href="benchmarks.html" class="active">Docs</a>
+        <a href="../index.html#research">Research</a>
+      </nav>
+      <div class="header-actions">
+        <a class="icon-btn" href="https://github.com/mitdbg/pgvectorfast" target="_blank" rel="noopener">GitHub</a>
+        <button class="icon-btn" id="theme-toggle" type="button" aria-label="Toggle color theme">Theme</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container docs-shell">
+    <aside class="docs-sidebar" aria-label="Documentation navigation">
+      <div class="docs-nav-title">Documentation</div>
+      <ul class="docs-nav-list">
+        <li><a href="../index.html">← Overview</a></li>
+        <li><a href="benchmarks.html" class="">Benchmarks &amp; Methodology</a></li>
+<li><a href="morphcache.html" class="">MorphCache Design</a></li>
+<li><a href="pgvector.html" class="">pgvector SQL Reference</a></li>
+<li><a href="apt.html" class="active">Debian APT Repository</a></li>
+      </ul>
+      <div class="docs-nav-title">On This Page</div>
+      <ul class="toc-list">
+        <li class="lvl-2"><a href="#quick-install">Quick Install (Debian 12 / 13)</a></li>
+<li class="lvl-2"><a href="#signing-keys">Public Signing Keys</a></li>
+<li class="lvl-2"><a href="#ubuntu-note">Ubuntu Note</a></li>
+      </ul>
+    </aside>
+    <article class="prose">
+      
+<h1 id="debian-apt-repository">pgvectorfast Debian APT Repository</h1>
+<p>Signed Debian 12 (<code>bookworm</code>) and Debian 13 (<code>trixie</code>) x86-64 (<code>amd64</code>) packages for <code>postgresql-18-pgvectorfast</code>, hosted directly at <code>https://mitdbg.github.io/pgvectorfast</code> alongside this site.</p>
+<p>Packages declare <code>Conflicts</code>, <code>Replaces</code>, and <code>Provides</code> for <code>postgresql-18-pgvector</code> and depend on matching <code>postgresql-18-dbgsym</code> symbols from the PostgreSQL PGDG APT repository.</p>
+
+<h2 id="quick-install">Quick Install (Debian 12 / 13)</h2>
+<p>1. Ensure the <a href="https://wiki.postgresql.org/wiki/Apt" target="_blank" rel="noopener">PostgreSQL PGDG APT repository</a> is enabled.</p>
+<p>2. Add the <code>pgvectorfast</code> signing key and APT source, then install:</p>
+<pre><code class="language-sh">sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://mitdbg.github.io/pgvectorfast/pgvectorfast.asc | sudo tee /etc/apt/keyrings/pgvectorfast.asc &gt;/dev/null
+echo "deb [signed-by=/etc/apt/keyrings/pgvectorfast.asc] https://mitdbg.github.io/pgvectorfast $(. /etc/os-release &amp;&amp; echo "$VERSION_CODENAME") main" | sudo tee /etc/apt/sources.list.d/pgvectorfast.list
+sudo apt-get update
+sudo apt-get install -y postgresql-18-pgvectorfast</code></pre>
+
+<h2 id="signing-keys">Public Signing Keys</h2>
+<ul>
+  <li>ASCII-armored GPG key: <a href="../pgvectorfast.asc"><code>pgvectorfast.asc</code></a></li>
+  <li>Binary GPG keyring: <a href="../pgvectorfast.gpg"><code>pgvectorfast.gpg</code></a></li>
+</ul>
+
+<h2 id="ubuntu-note">Ubuntu Note</h2>
+<p>Ubuntu PGDG packages compile PostgreSQL with <code>-flto=auto</code>, which inlines internal buffer-manager routines that Calico hooks at startup. On Ubuntu, use the <a href="../index.html#install">Docker image</a> (<code>zxjcarrot/pgvectorfast:0.3.0-pg18</code>) or build against a non-LTO PostgreSQL installation.</p>
+
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div><strong>pgvectorfast v0.3.0</strong> · MIT Data Systems Group (MIT DBG) · PostgreSQL License</div>
+      <div class="footer-links">
+        <a href="../index.html">Home</a>
+        <a href="https://github.com/mitdbg/pgvectorfast" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://hub.docker.com/r/zxjcarrot/pgvectorfast" target="_blank" rel="noopener">Docker Hub</a>
+        <a href="https://pgxn.org/dist/pgvectorfast" target="_blank" rel="noopener">PGXN</a>
+        <a href="apt.html">APT Repo</a>
+      </div>
+    </div>
+  </footer>
+  <script>
+    document.getElementById('theme-toggle').addEventListener('click', function() {
+      var dark = document.documentElement.getAttribute('data-theme') === 'dark';
+      document.documentElement.setAttribute('data-theme', dark ? 'light' : 'dark');
+      localStorage.setItem('pgvf-theme', dark ? 'light' : 'dark');
+    });
+  </script>
+</body>
+</html>

@@ -17,6 +17,7 @@ on:
       - 'CHANGELOG.md'
       - 'PGVECTOR.md'
       - 'BENCHMARKS.md'
+      - 'MORPHCACHE.md'
       - 'LICENSE'
       - '.github/workflows/pgxn.yml'
   workflow_dispatch:

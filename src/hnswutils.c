@@ -6,6 +6,7 @@
 #include "fmgr.h"
 #include "hnsw.h"
 #include "hnswio.h"
+#include "hnswdistfilter.h"
 #include "hnswsearch.h"
 #include "sparsevec.h"
 #include "storage/bufmgr.h"
@@ -17,6 +18,8 @@
 
 extern Datum vector_l2_squared_distance(PG_FUNCTION_ARGS);
 extern Datum vector_negative_inner_product(PG_FUNCTION_ARGS);
+extern Datum halfvec_l2_squared_distance(PG_FUNCTION_ARGS);
+extern Datum halfvec_negative_inner_product(PG_FUNCTION_ARGS);
 
 #if PG_VERSION_NUM < 170000
 static inline uint64
@@ -147,10 +150,17 @@ HnswOptionalProcInfo(Relation index, uint16 procnum)
 void
 HnswInitSupport(HnswSupport * support, Relation index)
 {
+	PGFunction	fn;
+
 	support->procinfo = index_getprocinfo(index, 1, HNSW_DISTANCE_PROC);
-	support->vectorDistance = support->procinfo->fn_addr == vector_l2_squared_distance
+	fn = support->procinfo->fn_addr;
+	support->isHalfvec = (fn == halfvec_l2_squared_distance ||
+						  fn == halfvec_negative_inner_product);
+	support->vectorDistance = (fn == vector_l2_squared_distance ||
+							   fn == halfvec_l2_squared_distance)
 		? HNSW_VECTOR_DISTANCE_L2
-		: (support->procinfo->fn_addr == vector_negative_inner_product
+		: ((fn == vector_negative_inner_product ||
+			fn == halfvec_negative_inner_product)
 		   ? HNSW_VECTOR_DISTANCE_INNER_PRODUCT : HNSW_VECTOR_DISTANCE_NONE);
 	support->collation = index->rd_indcollation[0];
 	support->normprocinfo = HnswOptionalProcInfo(index, HNSW_NORM_PROC);
@@ -746,7 +756,7 @@ HnswLoadElementImpl(BlockNumber blkno, OffsetNumber offno, double *distance, Hns
 		{
 			if (unlikely(a_vec->dim <= 0))
 				goto optimistic_element_failed;
-			vec_size = VECTOR_SIZE(a_vec->dim);
+			vec_size = support->isHalfvec ? HALFVEC_SIZE(a_vec->dim) : VECTOR_SIZE(a_vec->dim);
 			if (unlikely(vec_size > BLCKSZ - offsetof(HnswElementTupleData, data)))
 				goto optimistic_element_failed;
 		}
@@ -1126,7 +1136,8 @@ pg_noinline bool
 HnswLoadNeighborTidsAndHashSlow(BlockNumber neighborPage, OffsetNumber neighborOffno,
 								uint8 level, uint8 version, Relation index,
 								HnswSupport * support, int m, int lm, int lc,
-								uint32 mask, uint64 *slots,
+								uint32 mask, const uint32 *slots32,
+								const uint64 *slots64,
 								uint64 *tids48, uint32 *buckets, int *n_tids_out)
 {
 	ItemPointerData indextids[HNSW_MAX_M * 2];
@@ -1150,7 +1161,7 @@ HnswLoadNeighborTidsAndHashSlow(BlockNumber neighborPage, OffsetNumber neighborO
 		pos = hnsw_hash_tid48(tid48) & mask;
 		tids48[n_tids] = tid48;
 		buckets[n_tids] = pos;
-		__builtin_prefetch(&slots[pos], 0, 3);
+		__builtin_prefetch(slots32 != NULL ? (const void *) &slots32[pos] : (const void *) &slots64[pos], 0, 3);
 		n_tids++;
 	}
 
@@ -1164,19 +1175,25 @@ HnswLoadNeighborTidsAndHashSlow(BlockNumber neighborPage, OffsetNumber neighborO
  * When batch_out_ptr != NULL and missing blocks exist, starts async AIO reads without
  * waiting so caller can evaluate resident neighbors concurrently.
  */
-pg_noinline void
-HnswLoadUnvisitedRaw(BlockNumber neighborPage, OffsetNumber neighborOffno,
-					 uint8 level, uint8 version,
-					 HnswUnvisited * unvisited, int *unvisitedLength,
-					 visited_hash * v, Relation index, HnswSupport * support,
-					 int m, int lm, int lc,
-					 CalicoOptimisticSlot *slots_out, Size tuple_prefetch_bytes,
-					 Size min_valid_bytes, HnswElementTuple *etups_out,
-					 uint16 *etup_limits_out, CalicoAsyncBatch **batch_out_ptr)
+static pg_attribute_always_inline void
+HnswLoadUnvisitedBody(BlockNumber neighborPage, OffsetNumber neighborOffno,
+					  uint8 level, uint8 version,
+					  HnswUnvisited * unvisited, int *unvisitedLength,
+					  visited_hash * v, Relation index, HnswSupport * support,
+					  int m, int lm, int lc,
+					  CalicoOptimisticSlot *slots_out, Size tuple_prefetch_bytes,
+					  Size min_valid_bytes, HnswElementTuple *etups_out,
+					  uint16 *etup_limits_out, CalicoAsyncBatch **batch_out_ptr,
+					  uint64 dist_filter_rel_hash, bool dist_filter_active,
+					  uint64 *key_hashes_out)
 {
 	bool		use_prefetch = (calico_enable_optimistic_reads &&
 								hnsw_enable_prefetch &&
 								calico_is_active() && !RelationUsesLocalBuffers(index));
+	const bool	use_dist_filter = (dist_filter_active && use_prefetch && lc == 0 &&
+							  tuple_prefetch_bytes > 0 &&
+							  hnsw_enable_dist_filter && hnsw_dist_filter_tags != NULL &&
+							  hnsw_dist_filter_cpu_ok && key_hashes_out != NULL);
 	BlockNumber batch_blocknums[HNSW_MAX_M * 2];
 	uint16		linp_offs[HNSW_MAX_M * 2];
 	int			ulen = 0;
@@ -1188,13 +1205,18 @@ HnswLoadUnvisitedRaw(BlockNumber neighborPage, OffsetNumber neighborOffno,
 		(*batch_out_ptr)->num_ranges = 0;
 	}
 
-	if (!HnswCollectUnvisitedFromNeighbor(neighborPage, neighborOffno, level, version,
-										  NULL, unvisited, &ulen, v, index, support,
-										  m, lm, lc, use_prefetch,
-										  batch_blocknums, linp_offs))
+	if (!HnswCollectUnvisitedFromNeighborImpl(neighborPage, neighborOffno, level, version,
+											  NULL, unvisited, &ulen, v, index, support,
+											  m, lm, lc, use_prefetch && !use_dist_filter,
+											  batch_blocknums, linp_offs,
+											  !use_dist_filter, dist_filter_rel_hash,
+											  use_dist_filter, key_hashes_out))
 		return;
 
 	*unvisitedLength = ulen;
+	if (use_dist_filter)
+		return;
+
 	if (likely(use_prefetch && ulen > 0))
 	{
 		int			count = ulen;
@@ -1264,10 +1286,13 @@ HnswLoadUnvisitedRaw(BlockNumber neighborPage, OffsetNumber neighborOffno,
 					etups_out[j] = NULL;
 					etup_limits_out[j] = 0;
 				}
-				for (int j = 0; j < stage_b_prime; j++)
-					HnswPrefetchTupleStageB(etups_out[j], etup_limits_out[j]);
-				if (count > 0)
-					HnswPrefetchTupleStageC(etups_out[0], etup_limits_out[0]);
+				if (tuple_prefetch_bytes <= 2048)
+				{
+					for (int j = 0; j < stage_b_prime; j++)
+						HnswPrefetchTupleStageB(etups_out[j], etup_limits_out[j]);
+					if (count > 0)
+						HnswPrefetchTupleStageC(etups_out[0], etup_limits_out[0]);
+				}
 			}
 			else if (etups_out != NULL)
 			{
@@ -1309,6 +1334,43 @@ HnswLoadUnvisitedRaw(BlockNumber neighborPage, OffsetNumber neighborOffno,
 		if (unlikely(etup_limits_out != NULL && ulen > 0))
 			memset(etup_limits_out, 0, sizeof(uint16) * ulen);
 	}
+}
+
+pg_noinline void
+HnswLoadUnvisitedRaw(BlockNumber neighborPage, OffsetNumber neighborOffno,
+					 uint8 level, uint8 version,
+					 HnswUnvisited * unvisited, int *unvisitedLength,
+					 visited_hash * v, Relation index, HnswSupport * support,
+					 int m, int lm, int lc,
+					 CalicoOptimisticSlot *slots_out, Size tuple_prefetch_bytes,
+					 Size min_valid_bytes, HnswElementTuple *etups_out,
+					 uint16 *etup_limits_out, CalicoAsyncBatch **batch_out_ptr)
+{
+	HnswLoadUnvisitedBody(neighborPage, neighborOffno, level, version,
+						  unvisited, unvisitedLength, v, index, support,
+						  m, lm, lc, slots_out, tuple_prefetch_bytes,
+						  min_valid_bytes, etups_out, etup_limits_out,
+						  batch_out_ptr, 0, false, NULL);
+}
+
+pg_noinline void
+HnswLoadUnvisitedDistFiltered(BlockNumber neighborPage, OffsetNumber neighborOffno,
+						  uint8 level, uint8 version,
+						  HnswUnvisited * unvisited, int *unvisitedLength,
+						  visited_hash * v, Relation index, HnswSupport * support,
+						  int m, int lm, int lc,
+						  CalicoOptimisticSlot *slots_out, Size tuple_prefetch_bytes,
+						  Size min_valid_bytes, HnswElementTuple *etups_out,
+						  uint16 *etup_limits_out, CalicoAsyncBatch **batch_out_ptr,
+						  uint64 dist_filter_rel_hash, bool dist_filter_active,
+						  uint64 *key_hashes_out)
+{
+	HnswLoadUnvisitedBody(neighborPage, neighborOffno, level, version,
+						  unvisited, unvisitedLength, v, index, support,
+						  m, lm, lc, slots_out, tuple_prefetch_bytes,
+						  min_valid_bytes, etups_out, etup_limits_out,
+						  batch_out_ptr, dist_filter_rel_hash, dist_filter_active,
+						  key_hashes_out);
 }
 
 static void
@@ -1788,11 +1850,8 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 	if (unlikely(async_batch != NULL))
 		pfree(async_batch);
 
-	if (use_local_v && !inMemory && vh.tids.slots != NULL && !vh.tids.on_stack)
-	{
-		pfree(vh.tids.slots);
-		vh.tids.slots = NULL;
-	}
+	if (use_local_v && !inMemory)
+		hnsw_fast_visited_free(&vh.tids);
 
 	/* Add each element of W to w */
 	while (!pairingheap_is_empty(W))

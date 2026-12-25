@@ -240,7 +240,7 @@ HnswPrefetchHeapSlotMeta(const char *buf_blocks,
 
 	if (slot->entry_ptr != NULL)
 		__builtin_prefetch(slot->entry_ptr, 0, 3);
-	__builtin_prefetch(GetBufferDescriptor(slot->frame_id), 1, 3);
+	__builtin_prefetch(GetBufferDescriptor(slot->frame_id), 0, 3);
 	if (!slot->opt_valid)
 		return;
 
