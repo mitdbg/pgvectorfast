@@ -6,6 +6,9 @@
 #include "postgres.h"
 
 #include <math.h>
+#ifdef __x86_64__
+#include <cpuid.h>
+#endif
 
 #include "calico_internal.h"
 #include "hnswdistfilter.h"
@@ -195,7 +198,20 @@ HnswDistFilterShmemStartup(void)
 	hnsw_dist_filter_cpu_ok = __builtin_cpu_supports("avx2") &&
 		__builtin_cpu_supports("fma") &&
 		__builtin_cpu_supports("f16c");
-	hnsw_dist_filter_cpu_vnni = hnsw_dist_filter_cpu_ok && __builtin_cpu_supports("avxvnni");
+	hnsw_dist_filter_cpu_vnni = false;
+	if (hnsw_dist_filter_cpu_ok)
+	{
+		unsigned int eax = 0,
+					ebx = 0,
+					ecx = 0,
+					edx = 0;
+
+		if (__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx) && eax >= 1)
+		{
+			if (__get_cpuid_count(7, 1, &eax, &ebx, &ecx, &edx))
+				hnsw_dist_filter_cpu_vnni = ((eax & (1U << 4)) != 0);
+		}
+	}
 #else
 	hnsw_dist_filter_cpu_ok = false;
 	hnsw_dist_filter_cpu_vnni = false;
