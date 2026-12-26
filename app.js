@@ -281,8 +281,8 @@
         svg += `<line x1="${mx - 4}" y1="${yLo}" x2="${mx + 4}" y2="${yLo}" stroke="${c.text}" stroke-width="1.2" opacity="0.72" pointer-events="none"/>`;
 
         const labelTop = Math.min(y, yHi) - 6;
-        const lbl = mode === 'oom' ? fmtNum(r.qps, 1) : fmtNum(Math.round(r.qps), 0);
-        svg += `<text x="${mx}" y="${Math.max(pad.top - 4, labelTop)}" text-anchor="middle" font-size="10.5" font-weight="${st === 'pgvectorfast' ? '700' : '500'}" fill="${c.text}" pointer-events="none">${lbl}</text>`;
+        const lbl = (mode === 'oom' && r.qps < 100) ? fmtNum(r.qps, 1) : fmtNum(Math.round(r.qps), 0);
+        svg += `<text x="${mx}" y="${Math.max(pad.top - 4, labelTop)}" text-anchor="middle" font-size="10" font-weight="${st === 'pgvectorfast' ? '700' : '500'}" fill="${c.text}" pointer-events="none">${lbl}</text>`;
       });
     });
 
