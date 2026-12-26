@@ -25,6 +25,7 @@ import numpy as np
 from hnsw_data import DATASETS, QUERY_SEED
 
 IMAGES = {"chroma": "chromadb/chroma:1.5.9", "qdrant": "qdrant/qdrant:v1.20.1",
+          "qdrant_bq": "qdrant/qdrant:v1.20.1",
           "pgvector": "pgvector-upstream-bench:0.8.7",
           "pgvectorfast": "pgvectorfast-021-test:trixie"}
 
@@ -121,10 +122,18 @@ class Store:
         self.client = None
         self.col = None
         self.ef = None
+        self.oversampling = getattr(args, 'oversampling', None)
         self.swap_bytes = 0
         offset = {'deep10m': 10, 'dbpedia': 20, 'dpr1m': 30, 'cohere1m': 40}.get(args.dataset, 0)
-        self.http_port = 8800 + offset if args.store == 'chroma' else 8643 + offset
-        self.grpc_port = 8644 + offset
+        if args.store == 'chroma':
+            self.http_port = 8800 + offset
+            self.grpc_port = 8644 + offset
+        elif args.store == 'qdrant_bq':
+            self.http_port = 8743 + offset
+            self.grpc_port = 8744 + offset
+        else:
+            self.http_port = 8643 + offset
+            self.grpc_port = 8644 + offset
 
     def pause_gate(self):
         flag = self.a.output / f'{self.a.store}-{self.a.dataset}.pause'
@@ -238,12 +247,15 @@ class Store:
             from qdrant_client import models as m
             if not self.client.collection_exists(self.collection):
                 qdrant_dist = {'cosine': m.Distance.COSINE, 'l2': m.Distance.EUCLID, 'ip': m.Distance.DOT}[spec.distance]
+                qcfg = (m.BinaryQuantization(binary=m.BinaryQuantizationConfig(always_ram=True))
+                        if self.a.store == 'qdrant_bq' else None)
                 self.client.create_collection(self.collection,
                     vectors_config=m.VectorParams(size=dim,
                         distance=qdrant_dist,
                         memory=m.Memory.CACHED), shard_number=1,
                     hnsw_config=m.HnswConfigDiff(m=16, ef_construct=64,
                         memory=m.Memory.CACHED, max_indexing_threads=6),
+                    quantization_config=qcfg,
                     optimizers_config=m.OptimizersConfigDiff(indexing_threshold=0,
                         default_segment_number=1, max_segment_size=50000000,
                         max_optimization_threads=1))
@@ -295,7 +307,7 @@ class Store:
         self.pause_gate()
         actual = self.col.count() if self.a.store == 'chroma' else self.client.count(self.collection, exact=True).count
         assert actual == self.a.count, f'expected {self.a.count} vectors, found {actual}'
-        if self.a.store == 'qdrant':
+        if self.a.store in ('qdrant', 'qdrant_bq'):
             self.client.update_collection(self.collection,
                 optimizers_config=m.OptimizersConfigDiff(indexing_threshold=10000))
             deadline = time.monotonic() + 14400
@@ -374,8 +386,10 @@ class Store:
             r = self.col.query(query_embeddings=[q], n_results=10, include=[])
             return list(map(int, r['ids'][0]))
         from qdrant_client import models as m
+        qparams = (m.QuantizationSearchParams(rescore=True, oversampling=self.oversampling)
+                   if self.a.store == 'qdrant_bq' else None)
         r = self.client.query_points(self.collection, query=q,
-            search_params=m.SearchParams(hnsw_ef=self.ef, exact=False),
+            search_params=m.SearchParams(hnsw_ef=self.ef, exact=False, quantization=qparams),
             limit=10, with_payload=False, with_vectors=False)
         return [p.id for p in r.points]
 
@@ -383,6 +397,68 @@ class Store:
         spec = DATASETS[self.a.dataset]
         target = spec.target if self.a.target_recall is None else self.a.target_recall
         calibration_queries = spec.calibration_queries
+
+        if self.a.store == 'qdrant_bq':
+            os_grid = ([float(self.a.oversampling)] if self.a.oversampling is not None
+                       else [1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 15.0, 20.0, 30.0])
+            frontier = []
+            all_trials = {}
+            for ov in os_grid:
+                self.oversampling = ov
+                trials = {}
+                def recall_bq(ef):
+                    if ef not in trials:
+                        self.set_ef(ef)
+                        t0 = time.perf_counter()
+                        matches = sum(len(set(self.query(q)) & set(g))
+                            for q, g in zip(queries[:calibration_queries], gt[:calibration_queries]))
+                        dt = time.perf_counter() - t0
+                        rec = matches / (10 * calibration_queries)
+                        qps = calibration_queries / dt
+                        trials[ef] = {'recall': rec, 'qps': qps}
+                        print(f'calibration ov={ov} ef={ef}: recall@10={rec:.5f} cal_qps={qps:.1f}; target={target:.4f}', flush=True)
+                    return trials[ef]['recall']
+                max_ef = 1024
+                if recall_bq(max_ef) < target:
+                    all_trials[str(ov)] = trials
+                    continue
+                lo, hi = 10, 40
+                while recall_bq(hi) < target and hi < max_ef:
+                    hi = min(hi * 2, max_ef)
+                if recall_bq(lo) >= target:
+                    chosen_ef = lo
+                else:
+                    while hi - lo > 1:
+                        mid = (hi + lo) // 2
+                        if recall_bq(mid) < target:
+                            lo = mid
+                        else:
+                            hi = mid
+                    chosen_ef = hi
+                all_trials[str(ov)] = trials
+                frontier.append({'oversampling': ov, 'ef_search': chosen_ef,
+                                 'recall': trials[chosen_ef]['recall'],
+                                 'cal_qps': trials[chosen_ef]['qps']})
+                save(self.a.output / f'{self.a.store}-{self.a.dataset}-calibration.json',
+                    {'target': target, 'query_range': [0, calibration_queries],
+                     'query_order_seed': QUERY_SEED, 'frontier': frontier, 'trials': all_trials})
+                # Stop sweeping once we have 3 feasible points past the knee (higher oversampling only adds OOM I/O)
+                if len(frontier) >= 3 and chosen_ef <= 128:
+                    break
+            if not frontier:
+                raise RuntimeError('qdrant_bq could not reach target recall across oversampling grid')
+            # Pick the highest in-memory calibration QPS among feasible points (keeping ef reasonable)
+            best = max(frontier, key=lambda x: x['cal_qps'])
+            self.oversampling = best['oversampling']
+            print(f'selected qdrant_bq: oversampling={best["oversampling"]} ef={best["ef_search"]} recall={best["recall"]:.5f} cal_qps={best["cal_qps"]:.1f}', flush=True)
+            save(self.a.output / f'{self.a.store}-{self.a.dataset}-tuned.json',
+                {'ef_search': best['ef_search'], 'oversampling': best['oversampling'],
+                 'recall': best['recall'], 'target': target,
+                 'calibration_query_range': [0, calibration_queries],
+                 'query_order_seed': QUERY_SEED, 'selection': 'best_cal_qps_at_least_target',
+                 'frontier': frontier, 'trials': all_trials})
+            return best['ef_search']
+
         results = {}
 
         def recall(ef):
@@ -450,12 +526,15 @@ class Store:
         self.swap_bytes = self.a.swap_gib * 1024**3 if mode == 'paging' else 0
         tuned = json.loads((self.a.output / f'{self.a.store}-{self.a.dataset}-tuned.json').read_text())
         assert tuned['query_order_seed'] == QUERY_SEED
+        if self.a.store == 'qdrant_bq' and self.oversampling is None:
+            self.oversampling = tuned.get('oversampling')
         result = {'store': self.a.store, 'dataset': self.a.dataset, 'mode': mode,
             'memory_limit': memory, 'swap': bool(self.swap_bytes),
             'swap_allowance_bytes': self.swap_bytes,
             'server_cpus': str(self.a.server_cpu), 'client_cpu': self.a.client_cpu,
             'image': IMAGES[self.a.store], 'count': self.a.count,
             'dimension': spec.dimensions, 'distance': spec.distance, 'ef_search': tuned['ef_search'],
+            'oversampling': self.oversampling,
             'calibration': tuned, 'query_order_seed': QUERY_SEED,
             'query_range': spec.timed_range(mode)}
         try:
@@ -558,13 +637,16 @@ class Postgres(Store):
             '-p', '127.0.0.1:8842:5432', '-v', f'{self.data}:/benchdata',
             '--entrypoint', '/usr/lib/postgresql/18/bin/postgres', IMAGES[self.a.store],
             '-D', '/benchdata']
+        sb = self.a.shared_buffers if getattr(self.a, 'shared_buffers', None) else ('14GB' if memory == '16g' else '1536MB')
         settings = {'port': '5432', 'listen_addresses': '*', 'unix_socket_directories': '/tmp',
             'shared_preload_libraries': 'vectorfast' if active else '',
-            'shared_buffers': '14GB' if memory == '16g' else '1536MB',
+            'shared_buffers': sb,
             'huge_pages': 'off', 'max_parallel_workers_per_gather': '0',
             'max_connections': '20', 'max_worker_processes': '16', 'autovacuum': 'off',
             'checkpoint_timeout': '1h', 'max_wal_size': '16GB', 'track_io_timing': 'on',
             'io_method': 'io_uring', 'debug_io_direct': 'data'}
+        if active and getattr(self.a, 'morph_cache_size', None) is not None:
+            settings['hnsw.morph_cache_size'] = self.a.morph_cache_size
         for k, v in settings.items():
             cmd += ['-c', f'{k}={v}']
         shell(*cmd)
@@ -642,6 +724,9 @@ def main():
                    help='Additional swap allowance in paging mode (default: 16 GiB)')
     p.add_argument('--count', type=int, help='Number of base vectors to load (default: full dataset)')
     p.add_argument('--target-recall', type=float, help='Override the dataset calibration target')
+    p.add_argument('--oversampling', type=float, help='Override oversampling factor for qdrant_bq')
+    p.add_argument('--shared-buffers', help='Override PostgreSQL shared_buffers (e.g. 1280MB)')
+    p.add_argument('--morph-cache-size', help='Override pgvectorfast hnsw.morph_cache_size (e.g. 512MB)')
     p.add_argument('--image', help='Override the Docker image for this store')
     p.add_argument('--batch-size', type=int, default=2000)
     p.add_argument('--repeats', type=int, default=3)

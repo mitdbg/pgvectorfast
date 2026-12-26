@@ -108,9 +108,13 @@ regenerating the charts.
 
 ## Method
 
-- The HNSW indexes use float32 vectors, `M=16`, and `ef_construction=64` with
-  no quantization. SIFT10M and DEEP10M use L2 distance, DPR1M uses inner-product
-  distance, and Cohere1M and DBpedia use cosine distance.
+- The HNSW indexes use float32 vectors, `M=16`, and `ef_construction=64`.
+  SIFT10M and DEEP10M use L2 distance, DPR1M uses inner-product distance, and
+  Cohere1M and DBpedia use cosine distance. On the three high-dimensional
+  datasets (`DPR1M`, `Cohere1M`, `DBpedia`), Qdrant uses 1-bit Binary
+  Quantization (`--store qdrant_bq`, `always_ram=True`, `rescore=True`,
+  calibrated `oversampling`) and `pgvectorfast` runs MorphCache (using
+  `--morph-cache-size 416MB` with `shared_buffers=1536MB` at 2 GiB RAM).
 - Query indices are shuffled once with NumPy's default generator and seed
   `20261115`; every engine uses the same order. The split files record the
   original indices. Search effort is calibrated on the first 4,000 queries

@@ -2,7 +2,7 @@
 
 - Add **MorphCache** (`hnsw.enable_morphcache`, enabled by default for `dim >= 256`, configurable via `hnsw.morph_cache_size`), a unified shared-memory adaptive-precision vector and graph neighbor cache on top of Calico with zero index rebuilds, automatic memory-pressure adaptation, and zero extra RSS overhead on `< 256d` workloads. See `MORPHCACHE.md` for architecture details.
 - Optimize high-dimensional HNSW resident scoring with 4-way SIMD batching, prefetch overlap, and a compact 32-bit HNSW visited table.
-- Add matched-recall four-store HNSW benchmarks on DPR1M (768D IP), Cohere1M (1,024D cosine), and DBpedia (1,536D cosine) alongside SIFT10M and DEEP10M at 16 GiB and 2 GiB RAM (`4.6×–6.1×` vs. upstream pgvector in memory; `217.8×–393.9×` on high-dimensional workloads at 2 GiB RAM).
+- Add matched-recall four-store HNSW benchmarks on DPR1M (768D IP), Cohere1M (1,024D cosine), and DBpedia (1,536D cosine) alongside SIFT10M and DEEP10M at 16 GiB and 2 GiB RAM (`4.6×–6.1×` vs. upstream pgvector in memory; `220.4×–397.3×` vs. pgvector and `1.10×–3.54×` vs. Qdrant with Binary Quantization on high-dimensional workloads at 2 GiB RAM).
 - Add MorphCache and concurrent invalidation TAP test suites (`052`–`055`).
 - Launch the project website and interactive benchmark explorer at `https://mitdbg.github.io/pgvectorfast/`.
 

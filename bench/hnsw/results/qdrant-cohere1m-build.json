@@ -7,7 +7,7 @@
   "m": 16,
   "ef_construction": 64,
   "image": "qdrant/qdrant:v1.20.1",
-  "build_seconds": 265.67214956495445,
+  "build_seconds": 119.08837488701101,
   "resumed_from": 0,
   "image_digest": "[\"qdrant/qdrant@sha256:d18c8e5061be3eaea2f53fbee1f0bf0382dc59cbb9b7112e41ffcc937ec14220\"]",
   "collection_config": {
@@ -66,7 +66,14 @@
         "wal_segments_ahead": 0,
         "wal_retain_closed": 1
       },
-      "quantization_config": null,
+      "quantization_config": {
+        "binary": {
+          "always_ram": true,
+          "memory": null,
+          "encoding": null,
+          "query_encoding": null
+        }
+      },
       "strict_mode_config": null,
       "metadata": null
     },
@@ -75,6 +82,7 @@
       "length": 0,
       "deferred_points": null
     },
-    "created_at": "2026-12-25T18:46:43.524000Z"
-  }
+    "created_at": "2026-12-25T23:57:26.867000Z"
+  },
+  "quantization": "binary"
 }

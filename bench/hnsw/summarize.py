@@ -164,11 +164,11 @@ def main():
                                 ('oom', 'Larger-Than-Memory HNSW', '2 GiB RAM')]:
         fig, ax = new_chart(title, budget)
         if len(datasets) >= 5:
-            fig.set_size_inches(11.8, 6)
+            fig.set_size_inches(12.6, 6)
         xpos = np.arange(len(datasets))
-        width = .19
-        bar_scale = .86 if len(datasets) >= 5 else .92
-        label_fs = 10.5 if len(datasets) >= 5 else 12
+        width = .20 if len(datasets) >= 5 else .19
+        bar_scale = .84 if len(datasets) >= 5 else .92
+        label_fs = 10.0 if len(datasets) >= 5 else 12
         use_log = (mode == 'oom')
         peak = max(r.get('qps_max', r.get('qps', 0)) if r['outcome'] == 'ok' else 0
                    for r in plotted if r['mode'] == mode)
@@ -183,10 +183,13 @@ def main():
                           yerr=ranges, error_kw={'capsize': 3, 'elinewidth': 1}, zorder=3)
             for x, bar, r in zip(xs, bars, selected):
                 if r['outcome'] == 'ok':
-                    label = f"{r['qps']:,.1f}" if mode == 'oom' else f"{r['qps']:,.0f}"
+                    if mode == 'oom' and r['qps'] < 100:
+                        label = f"{r['qps']:,.1f}"
+                    else:
+                        label = f"{r['qps']:,.0f}"
                     top = max(bar.get_height(), r['qps_max'])
                     if use_log:
-                        ax.text(x, top * 1.14, label,
+                        ax.text(x, top * 1.15, label,
                                 ha='center', va='bottom', fontsize=label_fs)
                     else:
                         ax.text(x, top + peak * .018, label,

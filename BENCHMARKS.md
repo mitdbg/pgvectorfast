@@ -18,14 +18,18 @@ The README figures use Chroma's 16 GiB in-memory results and 2 GiB runs with
 - Hardware: Intel Core i9-13900K, 62 GiB host RAM, Samsung 980 PRO NVMe.
 - Each service has one pinned server CPU, one client on a separate CPU, and
   one outstanding query. Both PostgreSQL variants use PostgreSQL 18.7.
-- Indexes use float32 vectors, `M=16`, and `ef_construction=64`, without
-  on-disk quantization. SIFT10M and DEEP10M use L2 distance, DPR1M uses inner-product
-  distance, and Cohere1M and DBpedia use cosine distance. The PostgreSQL
-  variants share an identical heap/index snapshot; pgvectorfast enables
-  MorphCache automatically in shared memory for `dim >= 256`
-  (`hnsw.enable_morphcache = on`, `hnsw.morph_cache_size = -1`, ~307 MiB under
-  the 2 GiB cap). Chroma and Qdrant build their own float32 HNSW graphs from
-  the same vectors.
+- Indexes use float32 vectors, `M=16`, and `ef_construction=64`. SIFT10M and
+  DEEP10M use L2 distance, DPR1M uses inner-product distance, and Cohere1M and
+  DBpedia use cosine distance. The PostgreSQL variants share an identical
+  float32 heap/index snapshot; pgvectorfast enables MorphCache automatically in
+  shared memory for `dim >= 256` (`hnsw.enable_morphcache = on`, using default
+  auto-sizing at 16 GiB RAM and `hnsw.morph_cache_size = '416MB'` with
+  `shared_buffers = '1536MB'` at 2 GiB RAM, peaking at `1,946–2,013 MiB` with
+  zero swap). Chroma builds float32 HNSW graphs on all five datasets. Qdrant
+  uses float32 HNSW on SIFT10M and DEEP10M, and enables 1-bit Binary
+  Quantization (`always_ram=True`, exact float32 `rescore=True`, calibrated
+  `oversampling`: `20` on DPR1M, `30` on Cohere1M, `10` on DBpedia) on the
+  three high-dimensional datasets.
 - Total service memory, including file cache, is limited to **16 GiB** in memory
   and **2 GiB** for the larger-than-memory runs. Chroma uses up to 16 GiB of
   NVMe-backed swap in its larger-than-memory results. PostgreSQL uses 14 GiB
@@ -64,8 +68,9 @@ image identities, and environment details.
   pgvector on SIFT10M, **5.90×** on DEEP10M, **4.64×** on DPR1M, **4.76×** on
   Cohere1M, and **6.07×** on DBpedia.
 - At 2 GiB RAM, pgvectorfast delivers **5.67×** the throughput of upstream
-  pgvector on SIFT10M, **5.90×** on DEEP10M, **226.1×** on DPR1M, **393.9×** on
-  Cohere1M, and **217.8×** on DBpedia.
+  pgvector on SIFT10M, **5.90×** on DEEP10M, **220.4×** on DPR1M, **397.3×** on
+  Cohere1M, and **363.4×** on DBpedia — and **1.10×–3.54×** the throughput of
+  Qdrant (with Binary Quantization) on the high-dimensional datasets.
 
 ## Search calibration
 
@@ -82,15 +87,15 @@ image identities, and environment details.
 | DPR1M | pgvector | 275 | 0.95015 |
 | DPR1M | pgvectorfast | 264 | 0.95030 |
 | DPR1M | Chroma | 461 | 0.95000 |
-| DPR1M | Qdrant | 109 | 0.95025 |
+| DPR1M | Qdrant | 308 (BQ, ov=20) | 0.95000 |
 | Cohere1M | pgvector | 94 | 0.95000 |
 | Cohere1M | pgvectorfast | 84 | 0.95020 |
 | Cohere1M | Chroma | 132 | 0.95035 |
-| Cohere1M | Qdrant | 75 | 0.95025 |
+| Cohere1M | Qdrant | 10 (BQ, ov=30) | 0.95375 |
 | DBpedia | pgvector | 76 | 0.95010 |
 | DBpedia | pgvectorfast | 74 | 0.95020 |
 | DBpedia | Chroma | 119 | 0.95070 |
-| DBpedia | Qdrant | 52 | 0.95050 |
+| DBpedia | Qdrant | 106 (BQ, ov=10) | 0.95010 |
 
 ## In-Memory HNSW (16 GiB RAM)
 
@@ -107,15 +112,15 @@ image identities, and environment details.
 | DPR1M | pgvector | 275 | 0.9521 | 365.7 | 2.735 | 4.196 |
 | DPR1M | pgvectorfast | 264 | 0.9536 | 1,695.1 | 0.590 | 0.812 |
 | DPR1M | Chroma | 461 | 0.9553 | 594.3 | 1.683 | 2.170 |
-| DPR1M | Qdrant | 109 | 0.9536 | 1,471.4 | 0.680 | 0.886 |
+| DPR1M | Qdrant | 308 (BQ, ov=20) | 0.9469 | 1,767.7 | 0.566 | 0.638 |
 | Cohere1M | pgvector | 94 | 0.9519 | 538.5 | 1.857 | 2.454 |
 | Cohere1M | pgvectorfast | 84 | 0.9529 | 2,562.9 | 0.391 | 0.569 |
 | Cohere1M | Chroma | 132 | 0.9535 | 716.3 | 1.396 | 1.633 |
-| Cohere1M | Qdrant | 75 | 0.9521 | 1,138.0 | 0.879 | 1.060 |
+| Cohere1M | Qdrant | 10 (BQ, ov=30) | 0.9549 | 1,422.5 | 0.703 | 0.766 |
 | DBpedia | pgvector | 76 | 0.9461 | 444.0 | 2.253 | 3.103 |
 | DBpedia | pgvectorfast | 74 | 0.9504 | 2,695.0 | 0.372 | 0.511 |
 | DBpedia | Chroma | 119 | 0.9469 | 418.2 | 2.391 | 2.853 |
-| DBpedia | Qdrant | 52 | 0.9477 | 810.4 | 1.234 | 1.475 |
+| DBpedia | Qdrant | 106 (BQ, ov=10) | 0.9467 | 1,995.9 | 0.501 | 0.560 |
 
 ## Larger-Than-Memory HNSW (2 GiB RAM)
 
@@ -130,17 +135,17 @@ image identities, and environment details.
 | DEEP10M | Chroma | 59 | 0.8749 | 13.6 | 73.486 | 95.977 |
 | DEEP10M | Qdrant | 34 | 0.8779 | 17.9 | 55.976 | 74.427 |
 | DPR1M | pgvector | 275 | 0.9506 | 7.1 | 140.859 | 274.104 |
-| DPR1M | pgvectorfast | 264 | 0.9524 | 1,605.0 | 0.635 | 0.949 |
+| DPR1M | pgvectorfast | 264 | 0.9523 | 1,564.5 | 0.648 | 0.975 |
 | DPR1M | Chroma | 461 | 0.9491 | 12.8 | 78.252 | 162.427 |
-| DPR1M | Qdrant | 109 | 0.9534 | 31.9 | 31.349 | 62.387 |
+| DPR1M | Qdrant | 308 (BQ, ov=20) | 0.9470 | 1,424.8 | 0.722 | 1.146 |
 | Cohere1M | pgvector | 94 | 0.9525 | 5.9 | 169.685 | 268.375 |
-| Cohere1M | pgvectorfast | 84 | 0.9495 | 2,321.6 | 0.451 | 0.737 |
+| Cohere1M | pgvectorfast | 84 | 0.9461 | 2,341.3 | 0.442 | 0.696 |
 | Cohere1M | Chroma | 132 | 0.9552 | 6.4 | 155.043 | 237.180 |
-| Cohere1M | Qdrant | 75 | 0.9523 | 9.0 | 111.306 | 167.712 |
+| Cohere1M | Qdrant | 10 (BQ, ov=30) | 0.9556 | 662.3 | 2.397 | 4.766 |
 | DBpedia | pgvector | 76 | 0.9449 | 7.0 | 141.873 | 211.159 |
-| DBpedia | pgvectorfast | 74 | 0.9506 | 1,535.4 | 0.711 | 1.574 |
+| DBpedia | pgvectorfast | 74 | 0.9460 | 2,561.6 | 0.394 | 0.608 |
 | DBpedia | Chroma | 119 | 0.9469 | 5.1 | 196.668 | 293.839 |
-| DBpedia | Qdrant | 52 | 0.9442 | 7.9 | 126.642 | 180.031 |
+| DBpedia | Qdrant | 106 (BQ, ov=10) | 0.9431 | 1,130.4 | 1.338 | 3.032 |
 
 ## Chroma with OS Paging
 
