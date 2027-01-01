@@ -23,6 +23,7 @@ def main():
         assert set(split['calibration']).isdisjoint(split['timed'])
         for ram in [large,2]:
             paired={}
+            paired_indices=None
             for store in ['pgvector','pgvectorfast']:
                 r=json.loads((a.results/f'{store}-{dataset}-auto-{ram}g.json').read_text())
                 assert r['ram_gib']==ram and r['swap_gib']==16
@@ -37,9 +38,13 @@ def main():
                         assert state['calico_pool']['mode']=='calico'
                         assert state['calico_pool']['mapping_mismatches']==0
                 if ram==2: assert r['timed_read_bytes']>=64*1024**2
+                expected=r.get('timed_indices',split['timed'])
+                if paired_indices is None:
+                    paired_indices=expected
+                elif expected!=paired_indices:
+                    raise ValueError(f'{dataset} {ram} GiB: timed queries differ between stores')
                 for rep in r['repeats']:
                     actual=[q['query_index'] for q in rep['queries']]
-                    expected=r.get('timed_indices',split['timed'])
                     assert actual==expected
                     assert set(expected).issubset(split['timed'])
                     if ram!=2: assert expected==split['timed']
